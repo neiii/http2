@@ -160,13 +160,27 @@ the stack goes on taking, and stopped at its end with everything still waiting. 
 - What waits is measured against the window the peer was last told of
   (`FlowControl::unclaimed_capacity_beyond`), when a stream is queued and when it is sent.
 - It is asked again whenever that window shrinks with nothing released to announce: as a
-  later `SETTINGS` lowers it, as the peer acknowledges this side's first late, and as data is
-  released unannounced, which can leave padding waiting.
+  later `SETTINGS` lowers it, and as data is released unannounced, which can leave padding
+  waiting.
 
 The connection's own window needs neither: no `SETTINGS` changes it, and the connection asks
 each time it is polled.
 
-The tests of that are in `tests/h2-tests/tests/told_windows.rs`. FAIM's are in faim-http:
+What the stack counts of a stream can pass 2^31 - 1 while the peer's window doesn't: with the
+window it had before a smaller one, or with the 65,535 bytes a stream starts with, until the
+peer acknowledges a smaller first window. The release refuses a grant there, so the server
+never read it. So:
+
+- `Recv` knows the peer's initial window from the first `SETTINGS` on
+  (`peers_init_window_sz`), acknowledged or not.
+- A grant, or a `SETTINGS` that raises the window, is refused only when the peer's own window
+  would pass 2^31 - 1 (`FlowControl::peers_window_fits`), counting what it is still to be
+  told of: on a stream still receiving, and on the connection alike.
+- Otherwise the stack counts as much as goes, with room left for data not yet released, and
+  keeps the rest in mind (`FlowControl::count`), so the peer's window stays known exactly.
+
+The tests of that are in `src/proto/streams/flow_control.rs`, against an exact count over
+random schedules, and in `tests/h2-tests/tests/told_windows.rs`. FAIM's are in faim-http:
 `crates/faim-proxy/tests/integration/http2_fork.rs` (the four calls) and
 `crates/faim-daemon/tests/integration/emulation/client_windows.rs` (the windows of a whole
 connection).

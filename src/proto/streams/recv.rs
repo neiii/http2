@@ -66,10 +66,13 @@ pub(super) struct Recv {
     /// acknowledged, oldest first.
     told_settings: VecDeque<frame::Settings>,
 
-    /// FAIM (#1985): the initial window the latest of them to name one told the peer of. From
-    /// when one has, no window here is lowered, so the peer's streams may have less than is
-    /// counted here: see `beyond_peers_windows`.
-    told_init_window_sz: Option<WindowSize>,
+    /// FAIM (#1985): the initial window the peer was last told of, by this side's SETTINGS,
+    /// which it needn't have acknowledged, or by a later one. See `beyond_peers_windows`.
+    peers_init_window_sz: WindowSize,
+
+    /// FAIM (#1985): whether a later one named an initial window: from then on no window here
+    /// is lowered.
+    was_told_init_window: bool,
 }
 
 #[derive(Debug)]
@@ -120,7 +123,8 @@ impl Recv {
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
             told_settings: VecDeque::new(),
-            told_init_window_sz: None,
+            peers_init_window_sz: config.local_init_window_sz,
+            was_told_init_window: false,
         }
     }
 
@@ -136,12 +140,20 @@ impl Recv {
         task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
         if let Some(target) = settings.initial_window_size() {
-            if target > self.init_window_sz {
-                let inc = target - self.init_window_sz;
-                store.try_for_each(|mut stream| stream.recv_flow.grow_window(inc))?;
-                self.init_window_sz = target;
-            }
-            self.told_init_window_sz = Some(target);
+            let beyond = i64::from(self.init_window_sz) - i64::from(target);
+            store.try_for_each(|stream| {
+                let receives = !stream.state.is_recv_end_stream() && !stream.state.is_closed();
+                let in_flight = stream.in_flight_recv_data;
+                if receives && !stream.recv_flow.peers_window_fits(beyond, in_flight) {
+                    return Err(Reason::FLOW_CONTROL_ERROR);
+                }
+                Ok(())
+            })?;
+            let init = self.init_window_sz.max(target);
+            self.count_streams(init - self.init_window_sz, store);
+            self.init_window_sz = init;
+            self.peers_init_window_sz = target;
+            self.was_told_init_window = true;
             self.queue_window_updates_due(store);
             if !self.pending_window_updates.is_empty() {
                 if let Some(task) = task.take() {
@@ -162,17 +174,24 @@ impl Recv {
     }
 
     /// FAIM (#1985): how far each stream's window as the peer counts it is below the one
-    /// counted here.
-    fn beyond_peers_windows(&self) -> WindowSize {
-        self.told_init_window_sz
-            .map_or(0, |told| self.init_window_sz - told)
+    /// counted here, or above it, as until the peer acknowledges this side's first SETTINGS.
+    pub fn beyond_peers_windows(&self) -> i64 {
+        i64::from(self.init_window_sz) - i64::from(self.peers_init_window_sz)
+    }
+
+    /// FAIM (#1985): counts `inc` more of every stream's window here, whatever the peer's is.
+    fn count_streams(&mut self, inc: WindowSize, store: &mut Store) {
+        store.for_each(|mut stream| {
+            let in_flight = stream.in_flight_recv_data;
+            stream.recv_flow.count(inc, in_flight);
+        });
     }
 
     /// FAIM (#1985): whether `stream`'s peer, whose windows are `beyond` below those counted
     /// here, should be told of what was released on it. The peer sends no more on a stream
     /// whose window it has used up, so this is to be asked whenever that window shrinks, not
     /// only as data is released.
-    fn is_window_update_due(stream: &Stream, beyond: WindowSize) -> bool {
+    fn is_window_update_due(stream: &Stream, beyond: i64) -> bool {
         // FAIM (#559): only a stream still receiving gets a WINDOW_UPDATE, as
         // `send_stream_window_updates` decides when it pops one. Queued once the
         // connection has ended, the stream would stay queued, and in the store, for good.
@@ -555,7 +574,7 @@ impl Recv {
     /// FAIM (#1985): grows the window the peer may send into on the connection, and the
     /// capacity this side may announce on it, by `increment`. See `FlowControl::grow_window`.
     pub fn grow_connection_window(&mut self, increment: WindowSize) -> Result<(), Reason> {
-        self.flow.grow_window(increment)
+        self.flow.grow_window(increment, 0, self.in_flight_data)
     }
 
     /// FAIM (#1985): has the connection announce `capacity` released without a word by
@@ -704,12 +723,14 @@ impl Recv {
         if let Some(target) = settings.initial_window_size() {
             let old_sz = self.init_window_sz;
             // FAIM (#1985): the peer may have been told of a larger one since.
-            let target = if self.told_init_window_sz.is_some() {
-                target.max(old_sz)
-            } else {
-                target
-            };
+            if self.was_told_init_window {
+                let init = target.max(old_sz);
+                self.count_streams(init - old_sz, store);
+                self.init_window_sz = init;
+                return Ok(());
+            }
             self.init_window_sz = target;
+            self.peers_init_window_sz = target;
 
             tracing::trace!("update_initial_window_size; new={}; old={}", target, old_sz,);
 
@@ -742,8 +763,6 @@ impl Recv {
                             .map_err(proto::Error::library_go_away)?;
                         Ok::<_, proto::Error>(())
                     })?;
-                    // FAIM (#1985): a peer may acknowledge only once it has used them up.
-                    self.queue_window_updates_due(store);
                 }
                 Ordering::Greater => {
                     // We must increase the (local) window on every open stream.

@@ -138,7 +138,9 @@ impl RecvWindows {
             return Ok(());
         }
         let mut stream = me.store.find_mut(&id).ok_or(UserError::InactiveStreamId)?;
-        stream.recv_flow.grow_window(increment)?;
+        let beyond = me.actions.recv.beyond_peers_windows();
+        let in_flight = stream.in_flight_recv_data;
+        stream.recv_flow.grow_window(increment, beyond, in_flight)?;
         Ok(())
     }
 

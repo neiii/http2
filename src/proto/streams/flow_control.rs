@@ -47,6 +47,10 @@ pub struct FlowControl {
     /// This can go negative if a user declares a smaller target window than
     /// the peer knows about.
     available: Window,
+
+    /// FAIM (#1985): how much more both of them would hold if they could pass the largest
+    /// window there is. See `count`.
+    uncounted: WindowSize,
 }
 
 impl FlowControl {
@@ -54,6 +58,7 @@ impl FlowControl {
         FlowControl {
             window_size: Window(0),
             available: Window(0),
+            uncounted: 0,
         }
     }
 
@@ -86,16 +91,46 @@ impl FlowControl {
 
     /// FAIM (#490): grows the window the peer may send into, and the capacity this side
     /// may announce, both by `sz`, without a WINDOW_UPDATE to announce it: the peer has
-    /// been told by other means. Neither grows when either would pass its largest.
-    pub fn grow_window(&mut self, sz: WindowSize) -> Result<(), Reason> {
-        let window_size = self.window_size.add(sz)?;
-        if window_size.0 > MAX_WINDOW_SIZE as i32 {
+    /// been told by other means. Neither grows when the peer's window would pass the
+    /// largest there is, `beyond` and `in_flight` as `peers_window_fits` takes them.
+    pub fn grow_window(
+        &mut self,
+        sz: WindowSize,
+        beyond: i64,
+        in_flight: WindowSize,
+    ) -> Result<(), Reason> {
+        if !self.peers_window_fits(beyond - i64::from(sz), in_flight) {
             return Err(Reason::FLOW_CONTROL_ERROR);
         }
-        let available = self.available.add(sz)?;
-        self.window_size = window_size;
-        self.available = available;
+        self.count(sz, in_flight);
         Ok(())
+    }
+
+    /// FAIM (#1985): whether the window of a peer that is `beyond` below the one counted
+    /// here is no larger than RFC 9113 §6.9.1 allows, once it is told of everything it sent
+    /// that this side has or hasn't released, `in_flight` of it not yet.
+    pub fn peers_window_fits(&self, beyond: i64, in_flight: WindowSize) -> bool {
+        let counted = i64::from(self.window_size.0.max(self.available.0));
+        let peers = counted + i64::from(self.uncounted) + i64::from(in_flight) - beyond;
+        peers <= i64::from(MAX_WINDOW_SIZE)
+    }
+
+    /// FAIM (#1985): counts `sz` more of a window than before, in both, as far as they go
+    /// with room left for the `in_flight` bytes still to be released, and keeps the rest in
+    /// mind.
+    ///
+    /// This side goes on counting a window its peer was told is smaller, so the two of them
+    /// can pass the largest there is while the peer's own doesn't. What is counted here is
+    /// then as much as the peer can have at least.
+    pub fn count(&mut self, sz: WindowSize, in_flight: WindowSize) {
+        let more = self.uncounted.saturating_add(sz);
+        let counted = i64::from(self.window_size.0.max(self.available.0));
+        let room = i64::from(MAX_WINDOW_SIZE) - counted - i64::from(in_flight);
+        let counts = i64::from(more).min(room.max(0));
+        // It fits: no more than the room left below the largest.
+        self.window_size.0 += counts as i32;
+        self.available.0 += counts as i32;
+        self.uncounted = more - counts as WindowSize;
     }
 
     /// If a WINDOW_UPDATE frame should be sent, returns a positive number
@@ -111,8 +146,9 @@ impl FlowControl {
 
     /// FAIM (#1985): `unclaimed_capacity`, for a peer whose window is `beyond` below the one
     /// counted here: it was told of a smaller one that this side doesn't hold it to. What is
-    /// unclaimed is significant once it is to the peer, which stops at the end of its own.
-    pub fn unclaimed_capacity_beyond(&self, beyond: WindowSize) -> Option<WindowSize> {
+    /// unclaimed is significant once it is to the peer, which stops at the end of its own, or
+    /// here, as this side may count less until the peer acknowledges a larger window.
+    pub fn unclaimed_capacity_beyond(&self, beyond: i64) -> Option<WindowSize> {
         let available = self.available;
 
         if self.window_size >= available {
@@ -120,10 +156,11 @@ impl FlowControl {
         }
 
         let unclaimed = available.0 - self.window_size.0;
-        let peers = self.window_size.0.saturating_sub(beyond as i32);
-        let threshold = peers / UNCLAIMED_DENOMINATOR * UNCLAIMED_NUMERATOR;
+        let peers = i64::from(self.window_size.0) + i64::from(self.uncounted) - beyond;
+        let least = peers.min(i64::from(self.window_size.0));
+        let threshold = least / i64::from(UNCLAIMED_DENOMINATOR) * i64::from(UNCLAIMED_NUMERATOR);
 
-        if unclaimed < threshold {
+        if i64::from(unclaimed) < threshold {
             None
         } else {
             Some(unclaimed as WindowSize)
@@ -182,6 +219,10 @@ impl FlowControl {
             self.window_size,
             self.available
         );
+        // FAIM (#1985): what wasn't counted goes first.
+        let uncounted = sz.min(self.uncounted);
+        self.uncounted -= uncounted;
+        let sz = sz - uncounted;
         // This should not be able to overflow `window_size` from the bottom.
         self.window_size.decrease_by(sz)?;
         self.available.decrease_by(sz)?;
@@ -288,5 +329,200 @@ impl fmt::Display for Window {
 impl From<Window> for isize {
     fn from(w: Window) -> isize {
         w.0 as isize
+    }
+}
+
+/// FAIM (#1985): one stream's window against the peer's own, as RFC 9113 §6.9 has it.
+#[cfg(test)]
+mod told_windows {
+    use super::*;
+
+    const MAX: i64 = MAX_WINDOW_SIZE as i64;
+
+    struct Chance(u64);
+
+    impl Chance {
+        fn below(&mut self, n: i64) -> i64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as i64
+        }
+
+        /// A window, a grant or a length of any size, the largest and none among them.
+        fn size(&mut self) -> i64 {
+            match self.below(8) {
+                0 => 0,
+                1 => MAX,
+                2 => MAX - self.below(100_000),
+                3 => 65_535,
+                4 => self.below(MAX + 1),
+                5 => 1 << 30,
+                _ => self.below(1_000_000),
+            }
+        }
+    }
+
+    /// What `Recv` keeps, and the peer's window, counted apart from it.
+    struct Model {
+        flow: FlowControl,
+        /// The initial window counted here, and the peer's.
+        init: i64,
+        peers_init: i64,
+        peers: i64,
+        in_flight: i64,
+        unclaimed: i64,
+        was_told: bool,
+    }
+
+    impl Model {
+        fn new(first: i64) -> Self {
+            let mut flow = FlowControl::new();
+            flow.inc_window(65_535).unwrap();
+            flow.assign_capacity(65_535).unwrap();
+            Model {
+                flow,
+                init: 65_535,
+                peers_init: first,
+                peers: first,
+                in_flight: 0,
+                unclaimed: 0,
+                was_told: false,
+            }
+        }
+
+        fn beyond(&self) -> i64 {
+            self.init - self.peers_init
+        }
+
+        /// The smaller of the peer's window and what this side takes of it.
+        fn least(&self) -> i64 {
+            self.peers.min(i64::from(self.flow.window_size.0))
+        }
+
+        /// Whether the peer's window may grow by `sz`: with what it is still owed, too.
+        fn may_grow(&self, sz: i64) -> bool {
+            self.peers + self.unclaimed + self.in_flight + sz <= MAX
+        }
+
+        fn is_exact(&self) {
+            let counted = i64::from(self.flow.window_size.0);
+            let uncounted = i64::from(self.flow.uncounted);
+            assert_eq!(counted + uncounted - self.beyond(), self.peers);
+            assert_eq!(i64::from(self.flow.available.0) - counted, self.unclaimed);
+        }
+
+        /// The peer's acknowledgment of this side's first SETTINGS, which named `first`.
+        fn acknowledged(&mut self, first: i64) {
+            if self.was_told {
+                let init = self.init.max(first);
+                let inc = (init - self.init) as WindowSize;
+                self.flow.count(inc, self.in_flight as WindowSize);
+                self.init = init;
+            } else if first < self.init {
+                let dec = (self.init - first) as WindowSize;
+                self.flow.dec_recv_window(dec).unwrap();
+                self.init = first;
+            } else {
+                let inc = (first - self.init) as WindowSize;
+                self.flow.inc_window(inc).unwrap();
+                self.flow.assign_capacity(inc).unwrap();
+                self.init = first;
+            }
+        }
+
+        fn told(&mut self, target: i64) {
+            let may = self.may_grow(target - self.peers_init);
+            let in_flight = self.in_flight as WindowSize;
+            let beyond = self.init - target;
+            assert_eq!(self.flow.peers_window_fits(beyond, in_flight), may);
+            if may {
+                let init = self.init.max(target);
+                self.flow.count((init - self.init) as WindowSize, in_flight);
+                self.init = init;
+                self.peers += target - self.peers_init;
+                self.peers_init = target;
+                self.was_told = true;
+            }
+        }
+
+        fn granted(&mut self, sz: i64) {
+            let may = self.may_grow(sz);
+            let before = self.flow;
+            let (beyond, in_flight) = (self.beyond(), self.in_flight as WindowSize);
+            let grew = self.flow.grow_window(sz as WindowSize, beyond, in_flight);
+            assert_eq!(grew.is_ok(), may, "{:?} by {}", before, sz);
+            if may {
+                self.peers += sz;
+            }
+        }
+
+        fn received(&mut self, sz: i64, acknowledged: bool) {
+            // Until it acknowledges, a peer that was given more sends no more than 65,535.
+            let counted = i64::from(self.flow.window_size.0);
+            assert!(!acknowledged && !self.was_told || counted >= self.peers);
+            let sz = sz.min(self.peers).min(counted).max(0);
+            self.flow.send_data(sz as WindowSize).unwrap();
+            self.peers -= sz;
+            self.in_flight += sz;
+        }
+
+        fn released(&mut self, sz: i64, announced: bool) {
+            let sz = sz.min(self.in_flight);
+            self.in_flight -= sz;
+            if announced {
+                self.flow.assign_capacity(sz as WindowSize).unwrap();
+                self.unclaimed += sz;
+            }
+        }
+
+        fn announces(&mut self) {
+            let due = self.flow.unclaimed_capacity_beyond(self.beyond());
+            if let Some(sz) = due {
+                assert_eq!(i64::from(sz), self.unclaimed);
+                assert!(self.unclaimed >= self.least() / 2, "not worth it yet");
+                self.flow.inc_window(sz).unwrap();
+                self.peers += self.unclaimed;
+                self.unclaimed = 0;
+            }
+            // Never so much that the peer runs out with some of it kept back.
+            assert!(self.unclaimed == 0 || self.unclaimed < self.least() / 2);
+        }
+    }
+
+    /// A window counted here is the peer's to the byte, however large the two get: no grant
+    /// the peer may have is refused, and every one it may not.
+    #[test]
+    fn a_peers_window_is_counted_exactly_whatever_it_is_told() {
+        for seed in 1..=20_000_u64 {
+            let mut chance = Chance(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let first = chance.size();
+            let mut model = Model::new(first);
+            let mut acknowledged = false;
+            for _ in 0..60 {
+                let sz = chance.size();
+                match chance.below(9) {
+                    0 => model.told(sz),
+                    1 => model.granted(sz),
+                    // Up to the largest, exactly, and a byte past it.
+                    2 => {
+                        let room = MAX - model.peers - model.unclaimed - model.in_flight;
+                        let past = room + chance.below(2);
+                        if past <= MAX {
+                            model.granted(past.max(0));
+                        }
+                    }
+                    3 | 4 => model.received(sz, acknowledged),
+                    5 => model.released(sz, true),
+                    6 => model.released(sz, false),
+                    7 if !acknowledged => {
+                        model.acknowledged(first);
+                        acknowledged = true;
+                    }
+                    _ => model.announces(),
+                }
+                model.is_exact();
+            }
+        }
     }
 }

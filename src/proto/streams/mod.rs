@@ -65,6 +65,9 @@ pub struct Config {
     /// Initial window size of remote initiated streams
     pub remote_init_window_sz: WindowSize,
 
+    /// FAIM (#1985): the initial window this side's first SETTINGS names.
+    pub local_init_window_sz: WindowSize,
+
     /// Maximum number of remote initiated streams
     pub remote_max_initiated: Option<usize>,
 

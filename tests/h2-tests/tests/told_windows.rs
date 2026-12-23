@@ -230,6 +230,131 @@ async fn a_server_whose_window_falls_to_nothing_or_below_is_told_of_what_was_rel
     }
 }
 
+/// The largest window there is (RFC 9113 §6.9.1).
+const LARGEST: u32 = 0x7fff_ffff;
+
+/// The stack goes on counting the window its server no longer has, so a grant can take what
+/// it counts past the largest there is, and the server's nowhere near.
+#[tokio::test]
+async fn a_grant_after_a_very_large_window_was_lowered_reaches_the_server() {
+    h2_support::trace_init!();
+    for (from, to, grant) in [
+        (LARGEST, 65_535, 1_000_000),
+        (1 << 30, 65_535, 1 << 30),
+        // To the largest again, exactly.
+        (LARGEST, 65_535, LARGEST - 65_535),
+        (LARGEST, 0, 30_000),
+    ] {
+        for before in [0, 20_000] {
+            // What the server sent already leaves as much room.
+            arrives_whole(Lowered {
+                from,
+                to,
+                before,
+                grant,
+            })
+            .await;
+        }
+    }
+}
+
+/// How a stack takes what its client tells the server, on a stream whose head came.
+async fn told(first: u32) -> (Client, Server) {
+    let (io, srv) = mock::new();
+    join(
+        Client::asking(io, first),
+        Server::answering(srv, first, true),
+    )
+    .await
+}
+
+fn initial_window(size: u32) -> Vec<u8> {
+    [&[0, 4][..], &size.to_be_bytes()].concat()
+}
+
+#[track_caller]
+fn assert_refused(told: Result<(), Error>) {
+    let reason = told.unwrap_err().reason();
+    assert_eq!(reason, Some(Reason::FLOW_CONTROL_ERROR));
+}
+
+/// A client whose own window passes the largest breaks RFC 9113 §6.9.1, whatever the stack
+/// counts on top of it.
+#[tokio::test]
+async fn a_window_that_really_passes_the_largest_is_refused() {
+    h2_support::trace_init!();
+    let (client, _server) = told(LARGEST).await;
+    let windows = &client.windows;
+    assert_refused(windows.grow(1, 1));
+
+    windows.told_settings(&initial_window(65_535)).unwrap();
+    assert_refused(windows.grow(1, LARGEST - 65_535 + 1));
+    windows.grow(1, LARGEST - 65_535 - 10).unwrap();
+    // A SETTINGS raises it too (§6.9.2), one still below the window the stack counts.
+    assert_refused(windows.told_settings(&initial_window(65_535 + 11)));
+    windows.told_settings(&initial_window(65_535 + 10)).unwrap();
+    assert_refused(windows.grow(1, 1));
+
+    // Lowered, it has that much room again.
+    windows.told_settings(&initial_window(0)).unwrap();
+    windows.grow(1, 65_535 + 10).unwrap();
+    assert_refused(windows.grow(1, 1));
+}
+
+/// No SETTINGS changes the connection's window, so the stack's is the server's.
+#[tokio::test]
+async fn the_connections_window_grows_to_the_largest_and_no_further() {
+    h2_support::trace_init!();
+    let (mut client, mut server) = told(1_000_000).await;
+    let windows = client.windows.clone();
+    windows.grow(0, LARGEST - CONNECTION).unwrap();
+    assert_refused(windows.grow(0, 1));
+    windows.told_settings(&initial_window(LARGEST)).unwrap();
+    assert_refused(windows.grow(0, 1));
+
+    // What came of it may be granted again, and not before the client can have it.
+    server.send(500_000, 0).await;
+    idle_ms(50).await;
+    assert_refused(windows.grow(0, 1));
+    let mut read = 0;
+    while read < 500_000 {
+        let len = client.body.data().await.unwrap().unwrap().len();
+        let mut flow = client.body.flow_control().clone();
+        flow.release_capacity_unannounced(len).unwrap();
+        read += len;
+    }
+    assert_refused(windows.grow(0, 500_001));
+    windows.grow(0, 500_000).unwrap();
+}
+
+/// A client with a first window of nothing grants each stream by hand, as much as it likes,
+/// and may well before the server acknowledges that window: until then the stack counts the
+/// 65,535 bytes a stream starts with.
+#[tokio::test]
+async fn a_grant_of_the_largest_window_before_the_first_is_acknowledged_reaches_the_server() {
+    h2_support::trace_init!();
+    const BODY: usize = 700_000;
+    let (io, srv) = mock::new();
+    let (tell, granted) = oneshot::channel();
+    let server = async move {
+        let mut server = Server::answering(srv, 0, false).await;
+        granted.await.unwrap();
+        server.stream += i64::from(LARGEST);
+        server.srv.send_frame(frames::settings_ack()).await;
+        server.send(BODY, 0).await;
+        server.end().await;
+    };
+    let client = async move {
+        let mut client = Client::asking(io, 0).await;
+        client.windows.grow(1, LARGEST).unwrap();
+        assert_refused(client.windows.grow(1, 1));
+        tell.send(()).unwrap();
+        client.read_whole(BODY).await;
+        client.ends().await;
+    };
+    join(server, client).await;
+}
+
 /// A server may acknowledge the client's window only once it has used it up, and until then
 /// the stack counts the 65,535 bytes a stream starts with.
 #[tokio::test]
@@ -252,6 +377,31 @@ async fn a_server_that_acknowledges_a_smaller_window_late_is_told_of_what_was_re
         client.read_whole(WINDOW).await;
         read.send(()).unwrap();
         client.read_whole(REST).await;
+    };
+    join(server, client).await;
+}
+
+/// Until the server acknowledges a larger window, the stack takes no more of a stream than the
+/// 65,535 bytes it starts with, so it goes on making room as those are read.
+#[tokio::test]
+async fn a_server_that_acknowledges_a_larger_window_late_is_never_refused_what_it_sends() {
+    h2_support::trace_init!();
+    const BODY: usize = 400_000;
+    let (io, srv) = mock::new();
+    let server = async move {
+        let mut server = Server::answering(srv, 1_000_000, false).await;
+        for _ in 0..BODY / 20_000 {
+            server.send(20_000, 0).await;
+            // The client reads them.
+            idle_ms(2).await;
+        }
+        server.srv.send_frame(frames::settings_ack()).await;
+        server.end().await;
+    };
+    let client = async move {
+        let mut client = Client::asking(io, 1_000_000).await;
+        client.read_whole(BODY).await;
+        client.ends().await;
     };
     join(server, client).await;
 }
