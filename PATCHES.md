@@ -101,3 +101,29 @@ left, and that assertion aborted FAIM's tests on Linux.
 FAIM's tests of it are in faim-http's `crates/faim-proxy/tests/http2_fork.rs`: once a
 connection has ended at its server's EOF, a stream reset by its handle, and a response
 body read and released, leave no stream in the store when their handles drop.
+
+## A response accepted to its end outlasts an error after it (faim-http #2039)
+
+`src/proto/streams/state.rs`, `src/proto/streams/recv.rs`.
+
+The release forgets that a stream's receive half ended once the peer resets the stream or
+the connection ends, and reads the error after the last byte. RFC 9113 §8.1 has a server
+that needs no more of a request answer it in full, then stop it with `RST_STREAM`, so FAIM
+lost the answer to an upload the server refused.
+
+- `State` records in `recv_accepted_end` that the frame carrying `END_STREAM` was accepted
+  and queued: `Recv` sets it last, once nothing in the message can be refused.
+- A reset by the peer, a connection error or an EOF then closes the stream with
+  `Cause::ErrorAfterEndStream`: the receive half reads its end, and the send half the
+  error, as before.
+- An end that was announced or refused stays an error: a frame cut short, a message that
+  doesn't match its `content-length`, or one that arrives after the client reset the
+  stream itself.
+
+h2 0.4.21 has the same `ErrorAfterEndStream`, but takes it from the state alone, which
+closes before the frame is checked: trailers refused by ending the connection, once the
+client is past its limit on resets of its own, would read as an end.
+
+The tests are in `tests/h2-tests/tests/end_then_error.rs`. FAIM's are in faim-http's
+`crates/faim-proxy/src/h2_leg.rs` and
+`crates/faim-daemon/tests/integration/emulation/body_end.rs`.

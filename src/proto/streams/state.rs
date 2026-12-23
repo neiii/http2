@@ -52,6 +52,9 @@ use self::Peer::*;
 #[derive(Clone)]
 pub struct State {
     inner: Inner,
+    /// Whether the frame that ended the receive half was accepted whole: set by
+    /// `recv_accepted_end`, once nothing can refuse it any more.
+    recv_accepted_end: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +80,9 @@ enum Peer {
 enum Cause {
     EndStream,
     Error(Error),
+    /// The peer reset the stream, or the connection ended, after the receive half
+    /// had accepted its end: the error is the send half's alone.
+    ErrorAfterEndStream(Error),
 
     /// This indicates to the connection that a reset frame must be sent out
     /// once the send queue has been flushed.
@@ -251,6 +257,26 @@ impl State {
         }
     }
 
+    /// Records that the message whose end `recv_open` or `recv_close` read was accepted:
+    /// nothing in it was malformed, and all of it is queued to be read. What ends the
+    /// stream after takes none of it back.
+    ///
+    /// Both of those run before the frame is checked, so the state alone says that an end
+    /// was sent, not that what it ends is whole.
+    pub fn recv_accepted_end(&mut self) {
+        debug_assert!(self.is_recv_end_stream());
+        self.recv_accepted_end = true;
+    }
+
+    /// Why the stream is closed once `error` ended it, not the end of both its halves.
+    fn closed_by(&self, error: Error) -> Cause {
+        if self.recv_accepted_end {
+            Cause::ErrorAfterEndStream(error)
+        } else {
+            Cause::Error(error)
+        }
+    }
+
     /// The remote explicitly sent a RST_STREAM.
     ///
     /// # Arguments
@@ -282,10 +308,8 @@ impl State {
                     _state,
                     queued
                 );
-                self.inner = Closed(Cause::Error(Error::remote_reset(
-                    frame.stream_id(),
-                    frame.reason(),
-                )));
+                let error = Error::remote_reset(frame.stream_id(), frame.reason());
+                self.inner = Closed(self.closed_by(error));
             }
         }
     }
@@ -296,7 +320,7 @@ impl State {
             Closed(..) => {}
             _ => {
                 tracing::trace!("handle_error; err={:?}", err);
-                self.inner = Closed(Cause::Error(err.clone()));
+                self.inner = Closed(self.closed_by(err.clone()));
             }
         }
     }
@@ -306,13 +330,11 @@ impl State {
             Closed(..) => {}
             ref _state => {
                 tracing::trace!("recv_eof; state={:?}", _state);
-                self.inner = Closed(Cause::Error(
-                    io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "stream closed because of a broken pipe",
-                    )
-                    .into(),
-                ));
+                let error = io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "stream closed because of a broken pipe",
+                );
+                self.inner = Closed(self.closed_by(error.into()));
             }
         }
     }
@@ -357,7 +379,7 @@ impl State {
 
     pub fn is_local_error(&self) -> bool {
         match self.inner {
-            Closed(Cause::Error(ref e)) => e.is_local(),
+            Closed(Cause::Error(ref e) | Cause::ErrorAfterEndStream(ref e)) => e.is_local(),
             Closed(Cause::ScheduledLibraryReset(..)) => true,
             _ => false,
         }
@@ -366,7 +388,10 @@ impl State {
     pub fn is_remote_reset(&self) -> bool {
         matches!(
             self.inner,
-            Closed(Cause::Error(Error::Reset(_, _, Initiator::Remote)))
+            Closed(
+                Cause::Error(Error::Reset(_, _, Initiator::Remote))
+                    | Cause::ErrorAfterEndStream(Error::Reset(_, _, Initiator::Remote))
+            )
         )
     }
 
@@ -412,8 +437,11 @@ impl State {
     }
 
     pub fn is_recv_end_stream(&self) -> bool {
-        // In either case END_STREAM has been received
-        matches!(self.inner, Closed(Cause::EndStream) | HalfClosedRemote(..))
+        // In each case END_STREAM has been received
+        matches!(
+            self.inner,
+            Closed(Cause::EndStream | Cause::ErrorAfterEndStream(_)) | HalfClosedRemote(..)
+        )
     }
 
     pub fn is_closed(&self) -> bool {
@@ -438,7 +466,9 @@ impl State {
             Closed(Cause::ScheduledLibraryReset(reason)) => {
                 Err(proto::Error::library_go_away(reason))
             }
-            Closed(Cause::EndStream) | HalfClosedRemote(..) | ReservedLocal => Ok(false),
+            Closed(Cause::EndStream | Cause::ErrorAfterEndStream(_))
+            | HalfClosedRemote(..)
+            | ReservedLocal => Ok(false),
             _ => Ok(true),
         }
     }
@@ -446,10 +476,16 @@ impl State {
     /// Returns a reason if the stream has been reset.
     pub(super) fn ensure_reason(&self, mode: PollReset) -> Result<Option<Reason>, crate::Error> {
         match self.inner {
-            Closed(Cause::Error(Error::Reset(_, reason, _)))
-            | Closed(Cause::Error(Error::GoAway(_, reason, _)))
-            | Closed(Cause::ScheduledLibraryReset(reason)) => Ok(Some(reason)),
-            Closed(Cause::Error(ref e)) => Err(e.clone().into()),
+            Closed(
+                Cause::Error(Error::Reset(_, reason, _) | Error::GoAway(_, reason, _))
+                | Cause::ErrorAfterEndStream(
+                    Error::Reset(_, reason, _) | Error::GoAway(_, reason, _),
+                )
+                | Cause::ScheduledLibraryReset(reason),
+            ) => Ok(Some(reason)),
+            Closed(Cause::Error(ref e) | Cause::ErrorAfterEndStream(ref e)) => {
+                Err(e.clone().into())
+            }
             Open {
                 local: Streaming, ..
             }
@@ -464,7 +500,10 @@ impl State {
 
 impl Default for State {
     fn default() -> State {
-        State { inner: Inner::Idle }
+        State {
+            inner: Inner::Idle,
+            recv_accepted_end: false,
+        }
     }
 }
 

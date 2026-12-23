@@ -233,6 +233,7 @@ impl Recv {
         }
 
         let stream_id = frame.stream_id();
+        let is_end_stream = frame.is_end_stream();
         let (pseudo, fields) = frame.into_parts();
 
         if pseudo.protocol.is_some()
@@ -257,6 +258,9 @@ impl Recv {
             stream
                 .pending_recv
                 .push_back(&mut self.buffer, Event::Headers(message));
+            if is_end_stream {
+                stream.state.recv_accepted_end();
+            }
             stream.notify_recv();
 
             // Only servers can receive a headers frame that initiates the stream.
@@ -427,6 +431,7 @@ impl Recv {
         stream
             .pending_recv
             .push_back(&mut self.buffer, Event::Trailers(trailers));
+        stream.state.recv_accepted_end();
         stream.notify_recv();
 
         Ok(())
@@ -754,10 +759,14 @@ impl Recv {
             debug_assert!(_res.is_ok());
         }
 
+        let is_end_stream = frame.is_end_stream();
         let event = Event::Data(frame.into_payload());
 
         // Push the frame onto the recv buffer
         stream.pending_recv.push_back(&mut self.buffer, event);
+        if is_end_stream {
+            stream.state.recv_accepted_end();
+        }
         stream.notify_recv();
 
         Ok(())
