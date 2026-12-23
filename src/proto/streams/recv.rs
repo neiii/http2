@@ -460,6 +460,45 @@ impl Recv {
         }
     }
 
+    /// FAIM (#1985): grows the window the peer may send into on the connection, and the
+    /// capacity this side may announce on it, by `increment`. See `FlowControl::grow_window`.
+    pub fn grow_connection_window(&mut self, increment: WindowSize) -> Result<(), Reason> {
+        self.flow.grow_window(increment)
+    }
+
+    /// FAIM (#1985): has the connection announce `capacity` released without a word by
+    /// [`Self::release_capacity_unannounced`], as `release_connection_capacity` announces
+    /// what it releases.
+    pub fn announce_connection_capacity(
+        &mut self,
+        capacity: WindowSize,
+        task: &mut Option<Waker>,
+    ) -> Result<(), Reason> {
+        self.flow.assign_capacity(capacity)?;
+        if self.flow.unclaimed_capacity().is_some() {
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
+        Ok(())
+    }
+
+    /// FAIM (#1985): releases capacity as `release_capacity` does, but for good: no
+    /// WINDOW_UPDATE announces it, on the stream or the connection. Both windows stay as far
+    /// down as the data brought them, until `RecvWindows::grow` raises them.
+    pub fn release_capacity_unannounced(
+        &mut self,
+        capacity: WindowSize,
+        stream: &mut store::Ptr,
+    ) -> Result<(), UserError> {
+        if capacity > stream.in_flight_recv_data {
+            return Err(UserError::ReleaseCapacityTooBig);
+        }
+        self.in_flight_data -= capacity;
+        stream.in_flight_recv_data -= capacity;
+        Ok(())
+    }
+
     /// Releases capacity back to the connection & stream
     pub fn release_capacity(
         &mut self,

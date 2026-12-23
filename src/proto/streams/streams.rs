@@ -125,17 +125,34 @@ pub(crate) struct RecvWindows {
 }
 
 impl RecvWindows {
-    /// Grows stream `id`'s receive window, and the capacity this side may announce, by
-    /// `increment`, writing no WINDOW_UPDATE: the peer has been told by other means.
+    /// Grows stream `id`'s receive window, or the connection's for stream 0, and the
+    /// capacity this side may announce, by `increment`, writing no WINDOW_UPDATE: the peer
+    /// has been told by other means.
     pub fn grow(&self, id: StreamId, increment: WindowSize) -> Result<(), crate::Error> {
         let inner = self.inner.upgrade().ok_or(UserError::InactiveStreamId)?;
         let mut me = inner.lock();
         let me = &mut *me;
+        // FAIM (#1985)
+        if id.is_zero() {
+            me.actions.recv.grow_connection_window(increment)?;
+            return Ok(());
+        }
         let mut stream = me
             .store
             .find_mut(&id)
             .ok_or(UserError::InactiveStreamId)?;
         stream.recv_flow.grow_window(increment)?;
+        Ok(())
+    }
+
+    /// FAIM (#1985): has the connection announce `capacity`, released unannounced before.
+    pub fn announce(&self, capacity: WindowSize) -> Result<(), crate::Error> {
+        let inner = self.inner.upgrade().ok_or(UserError::InactiveStreamId)?;
+        let mut me = inner.lock();
+        let me = &mut *me;
+        me.actions
+            .recv
+            .announce_connection_capacity(capacity, &mut me.actions.task)?;
         Ok(())
     }
 }
@@ -1568,6 +1585,19 @@ impl OpaqueStreamRef {
         me.actions
             .recv
             .release_capacity(capacity, &mut stream, &mut me.actions.task)
+    }
+
+    /// FAIM (#1985): releases recv capacity with no WINDOW_UPDATE to announce it. See
+    /// `Recv::release_capacity_unannounced`.
+    pub fn release_capacity_unannounced(&mut self, capacity: WindowSize) -> Result<(), UserError> {
+        let mut me = self.inner.lock();
+        let me = &mut *me;
+
+        let mut stream = me.store.resolve(self.key);
+
+        me.actions
+            .recv
+            .release_capacity_unannounced(capacity, &mut stream)
     }
 
     /// Clear the receive queue and set the status to no longer receive data frames.
