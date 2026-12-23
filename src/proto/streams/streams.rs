@@ -145,6 +145,19 @@ impl RecvWindows {
         Ok(())
     }
 
+    /// FAIM (#1985): takes the SETTINGS whose payload is `payload`, which the peer is told
+    /// by other means, as this side's.
+    pub fn told_settings(&self, payload: &[u8]) -> Result<(), crate::Error> {
+        let head = frame::Head::new(frame::Kind::Settings, 0, StreamId::ZERO);
+        let settings =
+            frame::Settings::load(head, payload).map_err(|_| Reason::PROTOCOL_ERROR)?;
+        let inner = self.inner.upgrade().ok_or(UserError::InactiveStreamId)?;
+        let mut me = inner.lock();
+        let me = &mut *me;
+        me.actions.recv.told_settings(settings, &mut me.store)?;
+        Ok(())
+    }
+
     /// FAIM (#1985): has the connection announce `capacity`, released unannounced before.
     pub fn announce(&self, capacity: WindowSize) -> Result<(), crate::Error> {
         let inner = self.inner.upgrade().ok_or(UserError::InactiveStreamId)?;
@@ -277,6 +290,15 @@ where
             &mut me.counts,
             &mut me.actions.task,
         )
+    }
+
+    /// FAIM (#1985): see `Recv::acknowledged_told_settings`.
+    pub fn acknowledged_told_settings(&mut self) -> Option<frame::Settings> {
+        self.inner
+            .lock()
+            .actions
+            .recv
+            .acknowledged_told_settings()
     }
 
     pub fn apply_local_settings(&mut self, frame: &frame::Settings) -> Result<(), Error> {

@@ -387,6 +387,21 @@ impl RecvWindows {
         self.inner.grow(StreamId::from(stream), increment)
     }
 
+    /// Takes a `SETTINGS` the peer is told by other means, after this side's first, as this
+    /// side's own; `payload` is the frame's. A larger initial window counts at once, for
+    /// every stream. A larger frame size and another header table size count once the peer
+    /// acknowledges it, which it may now do. The rest of it changes nothing here.
+    ///
+    /// Call it before the peer can have read the frame, once for each and in their order.
+    ///
+    /// # Errors
+    ///
+    /// When the payload isn't valid, a stream's window would pass 2^31 - 1, or the connection
+    /// is gone.
+    pub fn told_settings(&self, payload: &[u8]) -> Result<(), crate::Error> {
+        self.inner.told_settings(payload)
+    }
+
     /// Has the connection announce `capacity` with a `WINDOW_UPDATE` of its own, once enough
     /// waits to be announced: data released with
     /// [`FlowControl::release_capacity_unannounced`](crate::FlowControl::release_capacity_unannounced)

@@ -130,7 +130,7 @@ The tests are in `tests/h2-tests/tests/end_then_error.rs`. FAIM's are in faim-ht
 
 ## Released data need not be announced, and the connection's window grows too (#1985)
 
-`src/client.rs`, `src/share.rs`, `src/proto/streams/recv.rs`,
+`src/client.rs`, `src/share.rs`, `src/proto/settings.rs`, `src/proto/streams/recv.rs`,
 `src/proto/streams/streams.rs`.
 
 A server that FAIM passes a client's `WINDOW_UPDATE`s to must read no others, or it is
@@ -142,12 +142,17 @@ with updates of its own on the stream and the connection.
 - `RecvWindows::grow` takes stream 0 for the connection's window, as `WINDOW_UPDATE` does.
 - `RecvWindows::announce` has the connection announce data released unannounced after all:
   a client that reset its stream never grants window for the data FAIM still held of it.
+- `RecvWindows::told_settings` takes a later `SETTINGS` its client sent, which FAIM passes
+  on too. The release knows only its own, so it would refuse the server's acknowledgment of
+  another as unexpected, and the data a larger initial window lets the server send. No
+  window is lowered from then on: the server keeps to what it was told, and a larger one
+  here refuses less.
 
 `release_capacity` is unchanged, and so is what the stack releases by itself: padding, and
 data on a stream that was reset or whose handles are gone. Those bytes never reach FAIM's
 client, so the stack still announces them.
 
 FAIM's tests of it are in faim-http: `crates/faim-proxy/tests/integration/http2_fork.rs` (the
-three calls) and `crates/faim-daemon/tests/integration/emulation/client_windows.rs` (the
+four calls) and `crates/faim-daemon/tests/integration/emulation/client_windows.rs` (the
 windows of a whole connection). The release's own test suite isn't part of the published
 crate, so it doesn't run here.
