@@ -119,10 +119,14 @@ lost the answer to an upload the server refused.
 - An end that was announced or refused stays an error: a frame cut short, a message that
   doesn't match its `content-length`, or one that arrives after the client reset the
   stream itself.
+- `Recv::recv_trailers` checks the `content-length` before it closes the receive half, as
+  `recv_data` does. The release closed it first. Past the client's limit on resets of its
+  own, trailers that come short end the connection in place of the stream, which passes
+  over a stream both halves have closed: a finished request read its short response as
+  whole.
 
 h2 0.4.21 has the same `ErrorAfterEndStream`, but takes it from the state alone, which
-closes before the frame is checked: trailers refused by ending the connection, once the
-client is past its limit on resets of its own, would read as an end.
+its trailers, and a head, close before they are checked.
 
 The tests are in `tests/h2-tests/tests/end_then_error.rs`. FAIM's are in faim-http's
 `crates/faim-proxy/src/h2_leg.rs` and

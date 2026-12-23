@@ -54,19 +54,31 @@ impl Read {
     }
 }
 
-/// Reads the response `answer` is, sent to a request whose body goes on in one write,
-/// once all of it has arrived.
+/// Whether a client has finished its request by the time it is answered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Upload {
+    GoesOn,
+    Finished,
+}
+
+/// Reads the response `answer` is, sent in one write to a request whose `upload` has got as
+/// far as it says, once all of it has arrived.
 async fn read_after(
     answer: Vec<u8>,
     then: Then,
     client: client::Builder,
+    upload: Upload,
 ) -> (Read, SendStream<Bytes>) {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
     tokio::spawn(async move {
         srv.assert_client_handshake().await;
-        srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
-            .await;
+        let head = frames::headers(1).request("POST", "https://example.com/");
+        srv.recv_frame(match upload {
+            Upload::GoesOn => head,
+            Upload::Finished => head.eos(),
+        })
+        .await;
         srv.send_bytes(&answer).await;
         if then == Then::StaysOpen {
             std::future::pending::<()>().await;
@@ -75,7 +87,8 @@ async fn read_after(
     let (mut send, conn) = client.handshake::<_, Bytes>(io).await.unwrap();
     tokio::spawn(async move { conn.await.ok() });
     let request = Request::post("https://example.com/").body(()).unwrap();
-    let (response, upload) = send.send_request(request, false).unwrap();
+    let finished = upload == Upload::Finished;
+    let (response, upload) = send.send_request(request, finished).unwrap();
     let mut body = response.await.expect("the head arrives").into_body();
     for _ in 0..64 {
         yield_once().await;
@@ -103,7 +116,7 @@ async fn read_after(
 }
 
 async fn read(answer: Vec<u8>, then: Then) -> Read {
-    let (read, _upload) = read_after(answer, then, client::Builder::new()).await;
+    let (read, _upload) = read_after(answer, then, client::Builder::new(), Upload::GoesOn).await;
     read
 }
 
@@ -160,7 +173,8 @@ async fn the_upload_still_reads_the_reset_after_a_whole_response() {
         reset(Reason::NO_ERROR),
     ];
     let builder = client::Builder::new();
-    let (read, mut upload) = read_after(answer.concat(), Then::StaysOpen, builder).await;
+    let (read, mut upload) =
+        read_after(answer.concat(), Then::StaysOpen, builder, Upload::GoesOn).await;
     read.whole();
     let reason = poll_fn(|cx| upload.poll_reset(cx)).await.unwrap();
     assert_eq!(reason, Reason::NO_ERROR);
@@ -238,19 +252,22 @@ async fn a_malformed_end_is_no_end_though_the_peer_resets_the_stream_after() {
 }
 
 /// Past the limit on its own resets, the client ends the connection in place of the
-/// stream, which had read the trailers' `END_STREAM` before it refused them.
+/// stream, whose request may have ended too: the trailers' `END_STREAM` closes nothing
+/// before they are accepted.
 #[tokio::test]
 async fn trailers_refused_by_ending_the_connection_are_no_end() {
-    let answer = [
-        frame(HEADERS, END_HEADERS, OK_9),
-        frame(DATA, 0, b"part"),
-        frame(HEADERS, END_HEADERS | END_STREAM, TRAILER),
-    ];
-    let mut builder = client::Builder::new();
-    builder.max_local_error_reset_streams(Some(0));
-    let (read, _upload) = read_after(answer.concat(), Then::StaysOpen, builder).await;
-    assert_eq!(read.body, b"part");
-    assert!(read.error.is_some(), "{:?}", read);
+    for upload in [Upload::GoesOn, Upload::Finished] {
+        let answer = [
+            frame(HEADERS, END_HEADERS, OK_9),
+            frame(DATA, 0, b"part"),
+            frame(HEADERS, END_HEADERS | END_STREAM, TRAILER),
+        ];
+        let mut builder = client::Builder::new();
+        builder.max_local_error_reset_streams(Some(0));
+        let (read, _upload) = read_after(answer.concat(), Then::StaysOpen, builder, upload).await;
+        assert_eq!(read.body, b"part", "{:?}", upload);
+        assert!(read.error.is_some(), "{:?}: {:?}", upload, read);
+    }
 }
 
 /// What the peer sends after the client reset the stream is dropped, its end with it.
