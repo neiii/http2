@@ -106,6 +106,13 @@ impl FlowControl {
     ///
     /// This represents pending outbound WINDOW_UPDATE frames.
     pub fn unclaimed_capacity(&self) -> Option<WindowSize> {
+        self.unclaimed_capacity_beyond(0)
+    }
+
+    /// FAIM (#1985): `unclaimed_capacity`, for a peer whose window is `beyond` below the one
+    /// counted here: it was told of a smaller one that this side doesn't hold it to. What is
+    /// unclaimed is significant once it is to the peer, which stops at the end of its own.
+    pub fn unclaimed_capacity_beyond(&self, beyond: WindowSize) -> Option<WindowSize> {
         let available = self.available;
 
         if self.window_size >= available {
@@ -113,7 +120,8 @@ impl FlowControl {
         }
 
         let unclaimed = available.0 - self.window_size.0;
-        let threshold = self.window_size.0 / UNCLAIMED_DENOMINATOR * UNCLAIMED_NUMERATOR;
+        let peers = self.window_size.0.saturating_sub(beyond as i32);
+        let threshold = peers / UNCLAIMED_DENOMINATOR * UNCLAIMED_NUMERATOR;
 
         if unclaimed < threshold {
             None

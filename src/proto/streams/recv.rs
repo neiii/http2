@@ -66,8 +66,10 @@ pub(super) struct Recv {
     /// acknowledged, oldest first.
     told_settings: VecDeque<frame::Settings>,
 
-    /// FAIM (#1985): whether the peer was told of any, from when no window here is lowered.
-    was_told_settings: bool,
+    /// FAIM (#1985): the initial window the latest of them to name one told the peer of. From
+    /// when one has, no window here is lowered, so the peer's streams may have less than is
+    /// counted here: see `beyond_peers_windows`.
+    told_init_window_sz: Option<WindowSize>,
 }
 
 #[derive(Debug)]
@@ -118,25 +120,33 @@ impl Recv {
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
             told_settings: VecDeque::new(),
-            was_told_settings: false,
+            told_init_window_sz: None,
         }
     }
 
     /// FAIM (#1985): takes `settings`, a later SETTINGS the peer is told by other means, as
     /// this side's. What the peer may send grows now, before it can have read them; the rest
-    /// waits for its acknowledgment. A smaller window is only what this side goes on taking:
-    /// the peer keeps to what it was told.
+    /// waits for its acknowledgment. This side goes on taking what a larger window allowed
+    /// before a smaller one, and the peer keeps to what it was told: what was released on a
+    /// stream may be worth announcing to it now.
     pub fn told_settings(
         &mut self,
         settings: frame::Settings,
         store: &mut Store,
+        task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
-        self.was_told_settings = true;
         if let Some(target) = settings.initial_window_size() {
             if target > self.init_window_sz {
                 let inc = target - self.init_window_sz;
                 store.try_for_each(|mut stream| stream.recv_flow.grow_window(inc))?;
                 self.init_window_sz = target;
+            }
+            self.told_init_window_sz = Some(target);
+            self.queue_window_updates_due(store);
+            if !self.pending_window_updates.is_empty() {
+                if let Some(task) = task.take() {
+                    task.wake();
+                }
             }
         }
         if settings.is_push_enabled() == Some(true) {
@@ -149,6 +159,49 @@ impl Recv {
     /// FAIM (#1985): the oldest of those the peer hadn't acknowledged, which it does now.
     pub fn acknowledged_told_settings(&mut self) -> Option<frame::Settings> {
         self.told_settings.pop_front()
+    }
+
+    /// FAIM (#1985): how far each stream's window as the peer counts it is below the one
+    /// counted here.
+    fn beyond_peers_windows(&self) -> WindowSize {
+        self.told_init_window_sz
+            .map_or(0, |told| self.init_window_sz - told)
+    }
+
+    /// FAIM (#1985): whether `stream`'s peer, whose windows are `beyond` below those counted
+    /// here, should be told of what was released on it. The peer sends no more on a stream
+    /// whose window it has used up, so this is to be asked whenever that window shrinks, not
+    /// only as data is released.
+    fn is_window_update_due(stream: &Stream, beyond: WindowSize) -> bool {
+        // FAIM (#559): only a stream still receiving gets a WINDOW_UPDATE, as
+        // `send_stream_window_updates` decides when it pops one. Queued once the
+        // connection has ended, the stream would stay queued, and in the store, for good.
+        stream.state.is_recv_streaming()
+            && stream.recv_flow.unclaimed_capacity_beyond(beyond).is_some()
+    }
+
+    /// FAIM (#1985): queues each stream whose peer should be told of what was released on it,
+    /// once every stream's window has shrunk.
+    fn queue_window_updates_due(&mut self, store: &mut Store) {
+        let beyond = self.beyond_peers_windows();
+        let pending = &mut self.pending_window_updates;
+        store.for_each(|mut stream| {
+            if Self::is_window_update_due(&stream, beyond) {
+                pending.push(&mut stream);
+            }
+        });
+    }
+
+    /// FAIM (#1985): queues `stream` if its peer should be told of what was released on it.
+    fn queue_window_update_due(&mut self, stream: &mut store::Ptr, task: &mut Option<Waker>) {
+        if Self::is_window_update_due(stream, self.beyond_peers_windows()) {
+            // Queue the stream for sending the WINDOW_UPDATE frame.
+            self.pending_window_updates.push(stream);
+
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
     }
 
     /// Returns the initial receive window size
@@ -524,17 +577,20 @@ impl Recv {
 
     /// FAIM (#1985): releases capacity as `release_capacity` does, but for good: no
     /// WINDOW_UPDATE announces it, on the stream or the connection. Both windows stay as far
-    /// down as the data brought them, until `RecvWindows::grow` raises them.
+    /// down as the data brought them, until `RecvWindows::grow` raises them. That can leave
+    /// what the stack released itself, as padding, worth announcing.
     pub fn release_capacity_unannounced(
         &mut self,
         capacity: WindowSize,
         stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
     ) -> Result<(), UserError> {
         if capacity > stream.in_flight_recv_data {
             return Err(UserError::ReleaseCapacityTooBig);
         }
         self.in_flight_data -= capacity;
         stream.in_flight_recv_data -= capacity;
+        self.queue_window_update_due(stream, task);
         Ok(())
     }
 
@@ -561,18 +617,7 @@ impl Recv {
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        // FAIM (#559): only a stream still receiving gets a WINDOW_UPDATE, as
-        // `send_stream_window_updates` decides when it pops one. Queued once the
-        // connection has ended, the stream would stay queued, and in the store, for good.
-        if stream.state.is_recv_streaming() && stream.recv_flow.unclaimed_capacity().is_some() {
-            // Queue the stream for sending the WINDOW_UPDATE frame.
-            self.pending_window_updates.push(stream);
-
-            if let Some(task) = task.take() {
-                task.wake();
-            }
-        }
-
+        self.queue_window_update_due(stream, task);
         Ok(())
     }
 
@@ -659,7 +704,7 @@ impl Recv {
         if let Some(target) = settings.initial_window_size() {
             let old_sz = self.init_window_sz;
             // FAIM (#1985): the peer may have been told of a larger one since.
-            let target = if self.was_told_settings {
+            let target = if self.told_init_window_sz.is_some() {
                 target.max(old_sz)
             } else {
                 target
@@ -697,6 +742,8 @@ impl Recv {
                             .map_err(proto::Error::library_go_away)?;
                         Ok::<_, proto::Error>(())
                     })?;
+                    // FAIM (#1985): a peer may acknowledge only once it has used them up.
+                    self.queue_window_updates_due(store);
                 }
                 Ordering::Greater => {
                     // We must increase the (local) window on every open stream.
@@ -1236,6 +1283,7 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
+        let beyond = self.beyond_peers_windows();
         loop {
             // Ensure the codec has capacity
             ready!(dst.poll_ready(cx))?;
@@ -1261,7 +1309,7 @@ impl Recv {
                 }
 
                 // TODO: de-dup
-                if let Some(incr) = stream.recv_flow.unclaimed_capacity() {
+                if let Some(incr) = stream.recv_flow.unclaimed_capacity_beyond(beyond) {
                     // Create the WINDOW_UPDATE frame
                     let frame = frame::WindowUpdate::new(stream.id, incr);
 

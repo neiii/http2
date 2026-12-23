@@ -130,7 +130,8 @@ The tests are in `tests/h2-tests/tests/end_then_error.rs`. FAIM's are in faim-ht
 
 ## Released data need not be announced, and the connection's window grows too (#1985)
 
-`src/client.rs`, `src/share.rs`, `src/proto/settings.rs`, `src/proto/streams/recv.rs`,
+`src/client.rs`, `src/share.rs`, `src/proto/settings.rs`,
+`src/proto/streams/flow_control.rs`, `src/proto/streams/recv.rs`,
 `src/proto/streams/streams.rs`.
 
 A server that FAIM passes a client's `WINDOW_UPDATE`s to must read no others, or it is
@@ -148,11 +149,24 @@ with updates of its own on the stream and the connection.
   window is lowered from then on: the server keeps to what it was told, and a larger one
   here refuses less.
 
-`release_capacity` is unchanged, and so is what the stack releases by itself: padding, and
-data on a stream that was reset or whose handles are gone. Those bytes never reach FAIM's
-client, so the stack still announces them.
+`release_capacity` still announces what it releases, and so does the stack what it releases
+by itself: padding, and data on a stream that was reset or whose handles are gone. Those
+bytes never reach FAIM's client.
 
-FAIM's tests of it are in faim-http: `crates/faim-proxy/tests/integration/http2_fork.rs` (the
-four calls) and `crates/faim-daemon/tests/integration/emulation/client_windows.rs` (the
-windows of a whole connection). The release's own test suite isn't part of the published
-crate, so it doesn't run here.
+The release announces on a stream once what waits is half of the window it counts, and
+looks only as data is released. A server that was told of a smaller window has less than
+the stack goes on taking, and stopped at its end with everything still waiting. So:
+
+- What waits is measured against the window the peer was last told of
+  (`FlowControl::unclaimed_capacity_beyond`), when a stream is queued and when it is sent.
+- It is asked again whenever that window shrinks with nothing released to announce: as a
+  later `SETTINGS` lowers it, as the peer acknowledges this side's first late, and as data is
+  released unannounced, which can leave padding waiting.
+
+The connection's own window needs neither: no `SETTINGS` changes it, and the connection asks
+each time it is polled.
+
+The tests of that are in `tests/h2-tests/tests/told_windows.rs`. FAIM's are in faim-http:
+`crates/faim-proxy/tests/integration/http2_fork.rs` (the four calls) and
+`crates/faim-daemon/tests/integration/emulation/client_windows.rs` (the windows of a whole
+connection).
