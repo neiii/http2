@@ -528,13 +528,16 @@ impl Recv {
         frame: frame::Headers,
         stream: &mut store::Ptr,
     ) -> Result<(), Error> {
-        // Transition the state
-        stream.state.recv_close()?;
-
+        // Before the state closes, as in `recv_data`: past the limit on resets of its own
+        // the connection ends in place of the stream, which passes over a stream both
+        // halves have closed.
         if stream.ensure_content_length_zero().is_err() {
             proto_err!(stream: "recv_trailers: content-length is not zero; stream={:?};",  stream.id);
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
         }
+
+        // Transition the state
+        stream.state.recv_close()?;
 
         let trailers = frame.into_fields();
 
