@@ -537,6 +537,30 @@ impl FlowControl {
             .release_capacity(sz as proto::WindowSize)
             .map_err(Into::into)
     }
+
+    /// FAIM (#1985): releases window capacity as [`release_capacity`] does, but sends no
+    /// `WINDOW_UPDATE` for it, now or later.
+    ///
+    /// For a peer that is told of its windows by other means: a proxy that sends the server
+    /// its client's own `WINDOW_UPDATE` frames raises this side's windows by them with
+    /// [`RecvWindows::grow`]. Capacity released this way that no such frame will cover goes
+    /// to [`RecvWindows::announce`].
+    ///
+    /// # Errors
+    ///
+    /// As [`release_capacity`]'s.
+    ///
+    /// [`release_capacity`]: #method.release_capacity
+    /// [`RecvWindows::grow`]: ../client/struct.RecvWindows.html#method.grow
+    /// [`RecvWindows::announce`]: ../client/struct.RecvWindows.html#method.announce
+    pub fn release_capacity_unannounced(&mut self, sz: usize) -> Result<(), crate::Error> {
+        if sz > proto::MAX_WINDOW_SIZE as usize {
+            return Err(UserError::ReleaseCapacityTooBig.into());
+        }
+        self.inner
+            .release_capacity_unannounced(sz as proto::WindowSize)
+            .map_err(Into::into)
+    }
 }
 
 // ===== impl PingPong =====

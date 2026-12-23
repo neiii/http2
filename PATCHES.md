@@ -101,3 +101,27 @@ left, and that assertion aborted FAIM's tests on Linux.
 FAIM's tests of it are in faim-http's `crates/faim-proxy/tests/http2_fork.rs`: once a
 connection has ended at its server's EOF, a stream reset by its handle, and a response
 body read and released, leave no stream in the store when their handles drop.
+
+## Released data need not be announced, and the connection's window grows too (#1985)
+
+`src/client.rs`, `src/share.rs`, `src/proto/streams/recv.rs`,
+`src/proto/streams/streams.rs`.
+
+A server that FAIM passes a client's `WINDOW_UPDATE`s to must read no others, or it is
+granted the same window twice. The release announces every byte the application releases,
+with updates of its own on the stream and the connection.
+
+- `FlowControl::release_capacity_unannounced` releases data without a `WINDOW_UPDATE` for
+  it, on the stream or the connection. Both windows stay down until they are grown.
+- `RecvWindows::grow` takes stream 0 for the connection's window, as `WINDOW_UPDATE` does.
+- `RecvWindows::announce` has the connection announce data released unannounced after all:
+  a client that reset its stream never grants window for the data FAIM still held of it.
+
+`release_capacity` is unchanged, and so is what the stack releases by itself: padding, and
+data on a stream that was reset or whose handles are gone. Those bytes never reach FAIM's
+client, so the stack still announces them.
+
+FAIM's tests of it are in faim-http: `crates/faim-proxy/tests/integration/http2_fork.rs` (the
+three calls) and `crates/faim-daemon/tests/integration/emulation/client_windows.rs` (the
+windows of a whole connection). The release's own test suite isn't part of the published
+crate, so it doesn't run here.

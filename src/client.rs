@@ -363,8 +363,8 @@ pub struct Builder {
 #[derive(Debug)]
 pub(crate) struct Peer;
 
-/// FAIM (#490): grows the receive windows of the streams a [`SendRequest`]'s connection
-/// opened, writing no `WINDOW_UPDATE`.
+/// FAIM (#490, #1985): grows the receive windows of a [`SendRequest`]'s connection and of the
+/// streams it opened, writing no `WINDOW_UPDATE`.
 ///
 /// For a peer that was told of the growth by other means: a proxy that sends the server
 /// its client's own `WINDOW_UPDATE` frames grows its stack's windows by the same amounts.
@@ -376,15 +376,27 @@ pub struct RecvWindows {
 }
 
 impl RecvWindows {
-    /// Grows the receive window of the stream `stream` by `increment`, and the capacity
-    /// the connection may announce on it with it, so the stack neither refuses the data
-    /// the peer may now send nor announces the growth again.
+    /// Grows the receive window of the stream `stream` by `increment`, or the connection's
+    /// for stream 0, and the capacity the connection may announce on it with it, so the
+    /// stack neither refuses the data the peer may now send nor announces the growth again.
     ///
     /// # Errors
     ///
     /// When the connection or the stream is gone, or the window would pass 2^31 - 1.
     pub fn grow(&self, stream: u32, increment: u32) -> Result<(), crate::Error> {
         self.inner.grow(StreamId::from(stream), increment)
+    }
+
+    /// Has the connection announce `capacity` with a `WINDOW_UPDATE` of its own, once enough
+    /// waits to be announced: data released with
+    /// [`FlowControl::release_capacity_unannounced`](crate::FlowControl::release_capacity_unannounced)
+    /// that the peer won't be told of by other means after all.
+    ///
+    /// # Errors
+    ///
+    /// When the connection is gone, or the window would pass 2^31 - 1.
+    pub fn announce(&self, capacity: u32) -> Result<(), crate::Error> {
+        self.inner.announce(capacity)
     }
 }
 
