@@ -73,6 +73,17 @@ impl Settings {
                     Ok(())
                 }
                 Local::ToSend(..) | Local::Synced => {
+                    // FAIM (#1985): the peer was told of a later one by other means.
+                    if let Some(told) = streams.acknowledged_told_settings() {
+                        if let Some(max) = told.max_frame_size() {
+                            codec.set_max_recv_frame_size(max as usize);
+                        }
+                        if let Some(val) = told.header_table_size() {
+                            codec.set_recv_header_table_size(val as usize);
+                        }
+                        return Ok(());
+                    }
+
                     // We haven't sent any SETTINGS frames to be ACKed, so
                     // this is very bizarre! Remote is either buggy or malicious.
                     proto_err!(conn: "received unexpected settings ack");

@@ -7,6 +7,7 @@ use crate::tracing;
 use http::{HeaderMap, Request, Response};
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::io;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
@@ -60,6 +61,13 @@ pub(super) struct Recv {
 
     /// If extended connect protocol is enabled.
     is_extended_connect_protocol_enabled: bool,
+
+    /// FAIM (#1985): each later SETTINGS the peer was told by other means and hasn't
+    /// acknowledged, oldest first.
+    told_settings: VecDeque<frame::Settings>,
+
+    /// FAIM (#1985): whether the peer was told of any, from when no window here is lowered.
+    was_told_settings: bool,
 }
 
 #[derive(Debug)]
@@ -109,7 +117,38 @@ impl Recv {
             refused: None,
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
+            told_settings: VecDeque::new(),
+            was_told_settings: false,
         }
+    }
+
+    /// FAIM (#1985): takes `settings`, a later SETTINGS the peer is told by other means, as
+    /// this side's. What the peer may send grows now, before it can have read them; the rest
+    /// waits for its acknowledgment. A smaller window is only what this side goes on taking:
+    /// the peer keeps to what it was told.
+    pub fn told_settings(
+        &mut self,
+        settings: frame::Settings,
+        store: &mut Store,
+    ) -> Result<(), Reason> {
+        self.was_told_settings = true;
+        if let Some(target) = settings.initial_window_size() {
+            if target > self.init_window_sz {
+                let inc = target - self.init_window_sz;
+                store.try_for_each(|mut stream| stream.recv_flow.grow_window(inc))?;
+                self.init_window_sz = target;
+            }
+        }
+        if settings.is_push_enabled() == Some(true) {
+            self.is_push_enabled = true;
+        }
+        self.told_settings.push_back(settings);
+        Ok(())
+    }
+
+    /// FAIM (#1985): the oldest of those the peer hadn't acknowledged, which it does now.
+    pub fn acknowledged_told_settings(&mut self) -> Option<frame::Settings> {
+        self.told_settings.pop_front()
     }
 
     /// Returns the initial receive window size
@@ -614,6 +653,12 @@ impl Recv {
 
         if let Some(target) = settings.initial_window_size() {
             let old_sz = self.init_window_sz;
+            // FAIM (#1985): the peer may have been told of a larger one since.
+            let target = if self.was_told_settings {
+                target.max(old_sz)
+            } else {
+                target
+            };
             self.init_window_sz = target;
 
             tracing::trace!("update_initial_window_size; new={}; old={}", target, old_sz,);
