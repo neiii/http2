@@ -1880,6 +1880,11 @@ impl proto::Peer for Peer {
 
         if let Some(status) = pseudo.status {
             b = b.status(status);
+        } else {
+            // FAIM (#2075), as h2 0.4.21: every response must include :status
+            // (RFC 9113 §8.3.2), and `http` would fill in a 200.
+            proto_err!(stream: "missing :status; stream={:?}", stream_id);
+            return Err(Error::library_reset(stream_id, Reason::PROTOCOL_ERROR));
         }
 
         let mut response = match b.body(()) {

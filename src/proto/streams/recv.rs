@@ -535,6 +535,12 @@ impl Recv {
             proto_err!(stream: "recv_trailers: content-length is not zero; stream={:?};",  stream.id);
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
         }
+        // FAIM (#2075): the fields past SETTINGS_MAX_HEADER_LIST_SIZE were dropped, so what
+        // is left isn't what the peer sent. Refused as a head over it is.
+        if frame.is_over_size() {
+            proto_err!(stream: "recv_trailers: frame is over size; stream={:?};",  stream.id);
+            return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+        }
 
         // Transition the state
         stream.state.recv_close()?;

@@ -211,3 +211,20 @@ The release's tests of it now expect no frame: `rst_stream_expires`, `rst_stream
 `padded_data_on_forgotten_stream_releases_connection_capacity` in `flow_control.rs` and
 `rogue_server_reused_headers` in `client_request.rs`. FAIM's is in faim-http's
 `crates/faim-daemon/tests/integration/emulation/crossed_resets.rs`.
+
+## Malformed responses don't pass for whole ones (faim-http #2075)
+
+`src/client.rs`, `src/proto/streams/recv.rs`.
+
+- Trailers over `SETTINGS_MAX_HEADER_LIST_SIZE` are refused with a stream error, as a head
+  over it is. The release dropped the fields past the limit and handed over the rest as the
+  whole, which can lose a gRPC call's status. They are refused before their `END_STREAM`
+  closes the stream, as trailers short of the `content-length` are.
+- A response head with no `:status` is refused with a stream error (RFC 9113 §8.3.2). The
+  release read it as a 200. h2 0.4.21 has the same check in the same place. The release's
+  test `srv_window_update_on_lower_stream_id` answered with such a head, and has a status now.
+
+The tests are `trailers_over_the_header_list_limit_are_no_end` in
+`tests/h2-tests/tests/end_then_error.rs` and
+`a_response_head_with_no_status_is_a_stream_error` in `client_request.rs`. FAIM's are in
+faim-http's `crates/faim-daemon/tests/integration/malformed_ends.rs`.

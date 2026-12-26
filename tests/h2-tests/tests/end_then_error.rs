@@ -251,6 +251,28 @@ async fn a_malformed_end_is_no_end_though_the_peer_resets_the_stream_after() {
     }
 }
 
+/// The fields past the limit are dropped as they are read, and the client must not take
+/// those left for all the peer sent (faim-http #2075).
+#[tokio::test]
+async fn trailers_over_the_header_list_limit_are_no_end() {
+    // `x: 1` counts 34 (RFC 9113 §6.5.2).
+    for (fields, whole) in [(2, true), (4, false)] {
+        for upload in [Upload::GoesOn, Upload::Finished] {
+            let answer = [
+                frame(HEADERS, END_HEADERS, OK),
+                frame(DATA, 0, b"part"),
+                frame(HEADERS, END_HEADERS | END_STREAM, &TRAILER.repeat(fields)),
+            ];
+            let mut builder = client::Builder::new();
+            builder.max_header_list_size(100);
+            let (read, _upload) =
+                read_after(answer.concat(), Then::StaysOpen, builder, upload).await;
+            assert_eq!(read.body, b"part");
+            assert_eq!(read.error.is_none(), whole, "{:?}: {:?}", upload, read);
+        }
+    }
+}
+
 /// Past the limit on its own resets, the client ends the connection in place of the
 /// stream, whose request may have ended too: the trailers' `END_STREAM` closes nothing
 /// before they are accepted.
