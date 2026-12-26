@@ -1063,6 +1063,14 @@ impl Inner {
         id: StreamId,
         reason: Reason,
     ) -> Result<(), crate::proto::error::GoAway> {
+        let peer = self.counts.peer();
+        // FAIM (#2104): as in `recv_headers`, for a frame refused before it got there.
+        if !peer.is_server()
+            && self.store.find_mut(&id).is_none()
+            && self.actions.may_have_forgotten_stream(peer, id)
+        {
+            return Ok(());
+        }
         let key = match self.store.find_entry(id) {
             Entry::Occupied(e) => e.key(),
             Entry::Vacant(e) => {

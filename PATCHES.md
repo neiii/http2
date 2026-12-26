@@ -202,6 +202,8 @@ FAIM's client never sent.
   arrives on a stream after it sent `RST_STREAM`.
 - It can't tell such a stream from one that ended, or from an id it skipped, so it ignores
   what comes on those as well.
+- Nor does it reset one for a frame its reader refused before that, such as a malformed
+  header block (`Inner::send_reset`).
 - A server still resets one.
 
 The release's tests of it now expect no frame: `rst_stream_expires`, `rst_stream_max` and

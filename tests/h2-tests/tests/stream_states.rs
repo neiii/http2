@@ -569,6 +569,9 @@ async fn skipped_stream_ids_are_implicitly_closed() {
         srv.send_frame(frames::headers(3).response(299)).await;
         // our client ignores it, as it can't tell if it had previously reset '3'.
         srv.ping_pong([1; 8]).await;
+        // a reset would come after the pong
+        idle_ms(20).await;
+        srv.ping_pong([2; 8]).await;
         srv.send_frame(frames::headers(5).response(200).eos()).await;
     };
 
@@ -729,6 +732,47 @@ async fn rst_stream_expires() {
     join(srv, client).await;
 }
 
+/// The frame reader refuses such a block before the stream is looked for (faim-http #2104).
+#[tokio::test]
+async fn a_malformed_head_on_a_forgotten_stream_resets_it_no_more() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        srv.recv_frame(frames::reset(1).cancel()).await;
+        srv.send_frame(frames::headers(1).field("connection", "close").eos())
+            .await;
+        srv.ping_pong([1; 8]).await;
+        // a reset would come after the pong
+        idle_ms(20).await;
+        srv.ping_pong([2; 8]).await;
+    };
+
+    let client = async move {
+        let (mut client, conn) = client::Builder::new()
+            .max_concurrent_reset_streams(0)
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+        let mut conn = Box::pin(async move { conn.await.expect("client") });
+        let response = client.get("https://example.com/");
+        drop(conn.drive(response).await.expect("response"));
+        conn.await;
+        drop(client);
+    };
+
+    join(srv, client).await;
+}
+
 #[tokio::test]
 async fn rst_stream_max() {
     h2_support::trace_init!();
@@ -764,6 +808,8 @@ async fn rst_stream_max() {
         // 3 has been evicted, and is ignored too
         srv.send_frame(frames::data(3, vec![0; 16]).eos()).await;
         srv.ping_pong([2; 8]).await;
+        idle_ms(20).await;
+        srv.ping_pong([3; 8]).await;
     };
 
     let client = async move {

@@ -1697,6 +1697,9 @@ async fn rogue_server_reused_headers() {
         srv.send_frame(frames::headers(1).response(200).eos()).await;
         srv.send_frame(frames::headers(1)).await;
         srv.ping_pong([1; 8]).await;
+        // a reset would come after the pong
+        idle_ms(20).await;
+        srv.ping_pong([2; 8]).await;
     };
 
     let h2 = async move {
