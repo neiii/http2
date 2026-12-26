@@ -375,6 +375,16 @@ pub struct RecvWindows {
     inner: proto::RecvWindows,
 }
 
+/// FAIM (#2108): a `SETTINGS` that [`RecvWindows::told_settings`] took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToldSettings {
+    /// Names it to [`RecvWindows::withdraw_settings`].
+    pub id: u64,
+    /// The cancelled streams whose window at the peer it takes past 2^31 - 1: the peer may
+    /// read it only after their resets.
+    pub relies_on: Vec<u32>,
+}
+
 impl RecvWindows {
     /// Grows the receive window of the stream `stream` by `increment`, or the connection's
     /// for stream 0, and the capacity the connection may announce on it with it, so the
@@ -394,15 +404,32 @@ impl RecvWindows {
     ///
     /// Call it before the peer can have read the frame, once for each and in their order.
     ///
-    /// `cancelled` are the streams that are to be reset, though this side hasn't been told to
-    /// yet: the peer's windows on them no longer matter, so they refuse nothing (#2108).
+    /// `cancelled` are the streams whose reset is still to be written, whether or not this side
+    /// was told to reset them yet: they refuse nothing, and [`ToldSettings::relies_on`] names
+    /// those that would have (#2108).
     ///
     /// # Errors
     ///
     /// When the payload isn't valid, a stream's window would pass 2^31 - 1, or the connection
     /// is gone.
-    pub fn told_settings(&self, payload: &[u8], cancelled: &[u32]) -> Result<(), crate::Error> {
+    pub fn told_settings(
+        &self,
+        payload: &[u8],
+        cancelled: &[u32],
+    ) -> Result<ToldSettings, crate::Error> {
         self.inner.told_settings(payload, cancelled)
+    }
+
+    /// Takes back the `SETTINGS` that `id` names, which the peer won't be told of after all:
+    /// no acknowledgment of it comes. What grew here stays grown, which refuses less.
+    ///
+    /// Call it before the peer's acknowledgment of any told after it can be read.
+    ///
+    /// # Errors
+    ///
+    /// When the connection is gone.
+    pub fn withdraw_settings(&self, id: u64) -> Result<(), crate::Error> {
+        self.inner.withdraw_settings(id)
     }
 
     /// Has the connection announce `capacity` with a `WINDOW_UPDATE` of its own, once enough

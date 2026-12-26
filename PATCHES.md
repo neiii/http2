@@ -239,8 +239,14 @@ faim-http's `crates/faim-daemon/tests/integration/malformed_ends.rs`.
 holds the request resets the stream here, so a stream the client had given up, with the
 largest window, had its `SETTINGS` refused.
 
-- It takes the streams that are to be reset, and passes over them in that check.
+- It takes the streams whose reset is still to be written, passes over them in that check, and
+  says which of them it relied on. The server still counts those until it reads their resets,
+  so FAIM sends the frame only after them.
+- `RecvWindows::withdraw_settings` takes back one that FAIM drops, as those resets didn't come
+  in time: the server acknowledges none for it, and its initial window is the one before.
 
-The test is `a_stream_about_to_be_reset_refuses_no_settings` in
-`tests/h2-tests/tests/told_windows.rs`. FAIM's is in faim-http's
-`crates/faim-daemon/tests/integration/emulation/client_windows.rs`.
+The tests are `a_stream_about_to_be_reset_refuses_no_settings` and
+`a_withdrawn_settings_is_never_acknowledged_nor_counted` in
+`tests/h2-tests/tests/told_windows.rs`. FAIM's are in faim-http's
+`crates/faim-daemon/tests/integration/emulation/client_windows.rs` and
+`crates/faim-proxy/src/reframe.rs`.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::ToldSettings;
 use crate::codec::UserError;
 use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
 use crate::proto;
@@ -11,6 +12,15 @@ use std::collections::VecDeque;
 use std::io;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
+
+/// FAIM (#1985): a later SETTINGS the peer was told by other means.
+#[derive(Debug)]
+struct Told {
+    id: u64,
+    settings: frame::Settings,
+    /// The initial window the peer was told of before it, if it names one.
+    window_before: Option<WindowSize>,
+}
 
 #[derive(Debug)]
 pub(super) struct Recv {
@@ -64,7 +74,10 @@ pub(super) struct Recv {
 
     /// FAIM (#1985): each later SETTINGS the peer was told by other means and hasn't
     /// acknowledged, oldest first.
-    told_settings: VecDeque<frame::Settings>,
+    told_settings: VecDeque<Told>,
+
+    /// FAIM (#2108): the id the next of those gets.
+    next_told: u64,
 
     /// FAIM (#1985): the initial window the peer was last told of, by this side's SETTINGS,
     /// which it needn't have acknowledged, or by a later one. See `beyond_peers_windows`.
@@ -123,6 +136,7 @@ impl Recv {
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
             told_settings: VecDeque::new(),
+            next_told: 0,
             peers_init_window_sz: config.local_init_window_sz,
             was_told_init_window: false,
         }
@@ -139,41 +153,80 @@ impl Recv {
         cancelled: &[u32],
         store: &mut Store,
         task: &mut Option<Waker>,
-    ) -> Result<(), Reason> {
+    ) -> Result<ToldSettings, Reason> {
+        let mut relies_on = Vec::new();
+        let mut window_before = None;
         if let Some(target) = settings.initial_window_size() {
             let beyond = i64::from(self.init_window_sz) - i64::from(target);
             store.try_for_each(|stream| {
+                let id = u32::from(stream.id);
+                // FAIM (#2108): the peer still counts one whose reset it hasn't read.
+                let is_cancelled = cancelled.contains(&id);
                 let receives = !stream.state.is_recv_end_stream()
-                    && !stream.state.is_closed()
-                    && !cancelled.contains(&u32::from(stream.id));
+                    && (is_cancelled || !stream.state.is_closed());
                 let in_flight = stream.in_flight_recv_data;
                 if receives && !stream.recv_flow.peers_window_fits(beyond, in_flight) {
-                    return Err(Reason::FLOW_CONTROL_ERROR);
+                    if !is_cancelled {
+                        return Err(Reason::FLOW_CONTROL_ERROR);
+                    }
+                    relies_on.push(id);
                 }
                 Ok(())
             })?;
             let init = self.init_window_sz.max(target);
             self.count_streams(init - self.init_window_sz, store);
             self.init_window_sz = init;
+            window_before = Some(self.peers_init_window_sz);
             self.peers_init_window_sz = target;
             self.was_told_init_window = true;
-            self.queue_window_updates_due(store);
-            if !self.pending_window_updates.is_empty() {
-                if let Some(task) = task.take() {
-                    task.wake();
-                }
-            }
+            self.announce_due(store, task);
         }
         if settings.is_push_enabled() == Some(true) {
             self.is_push_enabled = true;
         }
-        self.told_settings.push_back(settings);
-        Ok(())
+        let id = self.next_told;
+        self.next_told += 1;
+        self.told_settings.push_back(Told {
+            id,
+            settings,
+            window_before,
+        });
+        Ok(ToldSettings { id, relies_on })
+    }
+
+    /// FAIM (#2108): takes back the SETTINGS `id` names, which the peer is never told of: it
+    /// acknowledges none for it, and goes on with the initial window it was told before.
+    pub fn withdraw_settings(&mut self, id: u64, store: &mut Store, task: &mut Option<Waker>) {
+        let Some(at) = self.told_settings.iter().position(|told| told.id == id) else {
+            return;
+        };
+        let gone = self.told_settings.remove(at);
+        let Some(before) = gone.and_then(|told| told.window_before) else {
+            return;
+        };
+        let mut later = self.told_settings.iter_mut().skip(at);
+        match later.find_map(|told| told.window_before.as_mut()) {
+            Some(later) => *later = before,
+            None => {
+                self.peers_init_window_sz = before;
+                self.announce_due(store, task);
+            }
+        }
     }
 
     /// FAIM (#1985): the oldest of those the peer hadn't acknowledged, which it does now.
     pub fn acknowledged_told_settings(&mut self) -> Option<frame::Settings> {
-        self.told_settings.pop_front()
+        Some(self.told_settings.pop_front()?.settings)
+    }
+
+    /// FAIM (#1985): has the connection announce what is worth it once every window shrank.
+    fn announce_due(&mut self, store: &mut Store, task: &mut Option<Waker>) {
+        self.queue_window_updates_due(store);
+        if !self.pending_window_updates.is_empty() {
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
     }
 
     /// FAIM (#1985): how far each stream's window as the peer counts it is below the one

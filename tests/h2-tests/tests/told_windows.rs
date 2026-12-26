@@ -94,6 +94,7 @@ impl Server {
 struct Client {
     windows: client::RecvWindows,
     body: RecvStream,
+    upload: SendStream<Bytes>,
     _requests: client::SendRequest<Bytes>,
 }
 
@@ -111,10 +112,11 @@ impl Client {
         });
         let mut requests = requests.ready().await.unwrap();
         let request = Request::get("https://example.com/").body(()).unwrap();
-        let (response, _) = requests.send_request(request, true).unwrap();
+        let (response, upload) = requests.send_request(request, true).unwrap();
         Client {
             windows: requests.recv_windows(),
             body: response.await.unwrap().into_body(),
+            upload,
             _requests: requests,
         }
     }
@@ -273,7 +275,7 @@ fn initial_window(size: u32) -> Vec<u8> {
 }
 
 #[track_caller]
-fn assert_refused(told: Result<(), Error>) {
+fn assert_refused<T: std::fmt::Debug>(told: Result<T, Error>) {
     let reason = told.unwrap_err().reason();
     assert_eq!(reason, Some(Reason::FLOW_CONTROL_ERROR));
 }
@@ -283,13 +285,58 @@ fn assert_refused(told: Result<(), Error>) {
 #[tokio::test]
 async fn a_stream_about_to_be_reset_refuses_no_settings() {
     h2_support::trace_init!();
-    let (client, _server) = told(65_535).await;
+    let (mut client, _server) = told(65_535).await;
     let windows = &client.windows;
     windows.grow(1, LARGEST - 65_535).unwrap();
     let larger = initial_window(1 << 20);
     assert_refused(windows.told_settings(&larger, &[]));
     assert_refused(windows.told_settings(&larger, &[3]));
-    windows.told_settings(&larger, &[1]).unwrap();
+    let relies_on = |cancelled: &[u32]| {
+        let told = windows.told_settings(&larger, cancelled).unwrap();
+        told.relies_on
+    };
+    assert_eq!(relies_on(&[1, 3]), [1]);
+    // Reset here, and the peer still to read it.
+    client.upload.send_reset(Reason::CANCEL);
+    assert_eq!(relies_on(&[1, 3]), [1]);
+    assert_eq!(relies_on(&[]), [0; 0]);
+}
+
+/// Its acknowledgment never comes, so the next is of the one after it (faim-http #2108).
+#[tokio::test]
+async fn a_withdrawn_settings_is_never_acknowledged_nor_counted() {
+    h2_support::trace_init!();
+    let (client, mut server) = told(65_535).await;
+    let windows = &client.windows;
+    let tell = |size| {
+        let told = windows.told_settings(&initial_window(size), &[]);
+        told.unwrap().id
+    };
+    tell(1000);
+    let withdrawn = tell(LARGEST);
+    // The peer's is 1000 again.
+    windows.withdraw_settings(withdrawn).unwrap();
+    windows.withdraw_settings(withdrawn).unwrap();
+    windows.grow(1, LARGEST - 1000).unwrap();
+    assert_refused(windows.grow(1, 1));
+
+    // One told after it keeps its own.
+    let withdrawn = tell(900);
+    tell(500);
+    windows.withdraw_settings(withdrawn).unwrap();
+    windows.grow(1, 500).unwrap();
+    assert_refused(windows.grow(1, 1));
+
+    // Of 1000 and of 500, and no other.
+    for _ in 0..2 {
+        server.srv.send_frame(frames::settings_ack()).await;
+    }
+    server.srv.ping_pong([1; 8]).await;
+    server.srv.send_frame(frames::settings_ack()).await;
+    server
+        .srv
+        .recv_frame(frames::go_away(0).protocol_error())
+        .await;
 }
 
 /// A client whose own window passes the largest breaks RFC 9113 §6.9.1, whatever the stack
