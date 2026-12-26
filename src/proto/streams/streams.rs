@@ -146,7 +146,7 @@ impl RecvWindows {
 
     /// FAIM (#1985): takes the SETTINGS whose payload is `payload`, which the peer is told
     /// by other means, as this side's.
-    pub fn told_settings(&self, payload: &[u8]) -> Result<(), crate::Error> {
+    pub fn told_settings(&self, payload: &[u8], cancelled: &[u32]) -> Result<(), crate::Error> {
         let head = frame::Head::new(frame::Kind::Settings, 0, StreamId::ZERO);
         let settings = frame::Settings::load(head, payload).map_err(|_| Reason::PROTOCOL_ERROR)?;
         let inner = self.inner.upgrade().ok_or(UserError::InactiveStreamId)?;
@@ -154,7 +154,7 @@ impl RecvWindows {
         let me = &mut *me;
         me.actions
             .recv
-            .told_settings(settings, &mut me.store, &mut me.actions.task)?;
+            .told_settings(settings, cancelled, &mut me.store, &mut me.actions.task)?;
         Ok(())
     }
 

@@ -169,7 +169,7 @@ async fn arrives_whole(lowered: Lowered) {
         let mut client = Client::asking(io, from).await;
         client.read_whole(before).await;
         let settings = [&[0, 4][..], &to.to_be_bytes()].concat();
-        client.windows.told_settings(&settings).unwrap();
+        client.windows.told_settings(&settings, &[]).unwrap();
         if grant > 0 {
             client.windows.grow(1, grant).unwrap();
         }
@@ -278,6 +278,20 @@ fn assert_refused(told: Result<(), Error>) {
     assert_eq!(reason, Some(Reason::FLOW_CONTROL_ERROR));
 }
 
+/// One that is to be reset is still open here, and its window says nothing any more
+/// (faim-http #2108).
+#[tokio::test]
+async fn a_stream_about_to_be_reset_refuses_no_settings() {
+    h2_support::trace_init!();
+    let (client, _server) = told(65_535).await;
+    let windows = &client.windows;
+    windows.grow(1, LARGEST - 65_535).unwrap();
+    let larger = initial_window(1 << 20);
+    assert_refused(windows.told_settings(&larger, &[]));
+    assert_refused(windows.told_settings(&larger, &[3]));
+    windows.told_settings(&larger, &[1]).unwrap();
+}
+
 /// A client whose own window passes the largest breaks RFC 9113 §6.9.1, whatever the stack
 /// counts on top of it.
 #[tokio::test]
@@ -287,16 +301,18 @@ async fn a_window_that_really_passes_the_largest_is_refused() {
     let windows = &client.windows;
     assert_refused(windows.grow(1, 1));
 
-    windows.told_settings(&initial_window(65_535)).unwrap();
+    windows.told_settings(&initial_window(65_535), &[]).unwrap();
     assert_refused(windows.grow(1, LARGEST - 65_535 + 1));
     windows.grow(1, LARGEST - 65_535 - 10).unwrap();
     // A SETTINGS raises it too (§6.9.2), one still below the window the stack counts.
-    assert_refused(windows.told_settings(&initial_window(65_535 + 11)));
-    windows.told_settings(&initial_window(65_535 + 10)).unwrap();
+    assert_refused(windows.told_settings(&initial_window(65_535 + 11), &[]));
+    windows
+        .told_settings(&initial_window(65_535 + 10), &[])
+        .unwrap();
     assert_refused(windows.grow(1, 1));
 
     // Lowered, it has that much room again.
-    windows.told_settings(&initial_window(0)).unwrap();
+    windows.told_settings(&initial_window(0), &[]).unwrap();
     windows.grow(1, 65_535 + 10).unwrap();
     assert_refused(windows.grow(1, 1));
 }
@@ -309,7 +325,9 @@ async fn the_connections_window_grows_to_the_largest_and_no_further() {
     let windows = client.windows.clone();
     windows.grow(0, LARGEST - CONNECTION).unwrap();
     assert_refused(windows.grow(0, 1));
-    windows.told_settings(&initial_window(LARGEST)).unwrap();
+    windows
+        .told_settings(&initial_window(LARGEST), &[])
+        .unwrap();
     assert_refused(windows.grow(0, 1));
 
     // What came of it may be granted again, and not before the client can have it.

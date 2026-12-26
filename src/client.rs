@@ -394,12 +394,15 @@ impl RecvWindows {
     ///
     /// Call it before the peer can have read the frame, once for each and in their order.
     ///
+    /// `cancelled` are the streams that are to be reset, though this side hasn't been told to
+    /// yet: the peer's windows on them no longer matter, so they refuse nothing (#2108).
+    ///
     /// # Errors
     ///
     /// When the payload isn't valid, a stream's window would pass 2^31 - 1, or the connection
     /// is gone.
-    pub fn told_settings(&self, payload: &[u8]) -> Result<(), crate::Error> {
-        self.inner.told_settings(payload)
+    pub fn told_settings(&self, payload: &[u8], cancelled: &[u32]) -> Result<(), crate::Error> {
+        self.inner.told_settings(payload, cancelled)
     }
 
     /// Has the connection announce `capacity` with a `WINDOW_UPDATE` of its own, once enough

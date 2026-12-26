@@ -136,13 +136,16 @@ impl Recv {
     pub fn told_settings(
         &mut self,
         settings: frame::Settings,
+        cancelled: &[u32],
         store: &mut Store,
         task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
         if let Some(target) = settings.initial_window_size() {
             let beyond = i64::from(self.init_window_sz) - i64::from(target);
             store.try_for_each(|stream| {
-                let receives = !stream.state.is_recv_end_stream() && !stream.state.is_closed();
+                let receives = !stream.state.is_recv_end_stream()
+                    && !stream.state.is_closed()
+                    && !cancelled.contains(&u32::from(stream.id));
                 let in_flight = stream.in_flight_recv_data;
                 if receives && !stream.recv_flow.peers_window_fits(beyond, in_flight) {
                     return Err(Reason::FLOW_CONTROL_ERROR);

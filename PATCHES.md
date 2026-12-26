@@ -229,3 +229,18 @@ The tests are `trailers_over_the_header_list_limit_are_no_end` in
 `tests/h2-tests/tests/end_then_error.rs` and
 `a_response_head_with_no_status_is_a_stream_error` in `client_request.rs`. FAIM's are in
 faim-http's `crates/faim-daemon/tests/integration/malformed_ends.rs`.
+
+## A stream about to be reset refuses no SETTINGS (faim-http #2108)
+
+`src/client.rs`, `src/proto/streams/streams.rs`, `src/proto/streams/recv.rs`.
+
+`RecvWindows::told_settings` refuses a `SETTINGS` that takes a stream's window past
+2^31 - 1. FAIM reads its client's reset and the `SETTINGS` behind it before the task that
+holds the request resets the stream here, so a stream the client had given up, with the
+largest window, had its `SETTINGS` refused.
+
+- It takes the streams that are to be reset, and passes over them in that check.
+
+The test is `a_stream_about_to_be_reset_refuses_no_settings` in
+`tests/h2-tests/tests/told_windows.rs`. FAIM's is in faim-http's
+`crates/faim-daemon/tests/integration/emulation/client_windows.rs`.
