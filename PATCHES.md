@@ -219,7 +219,8 @@ The release's tests of it now expect no frame: `rst_stream_expires`, `rst_stream
 - Trailers over `SETTINGS_MAX_HEADER_LIST_SIZE` are refused with a stream error, as a head
   over it is. The release dropped the fields past the limit and handed over the rest as the
   whole, which can lose a gRPC call's status. They are refused before their `END_STREAM`
-  closes the stream, as trailers short of the `content-length` are.
+  closes the stream, as trailers short of the `content-length` are. A block over the limit
+  after the response has ended is none of its trailers, and doesn't fail it.
 - A response head with no `:status` is refused with a stream error (RFC 9113 §8.3.2). The
   release read it as a 200. h2 0.4.21 has the same check in the same place. The release's
   test `srv_window_update_on_lower_stream_id` answered with such a head, and has a status now.

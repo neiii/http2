@@ -536,8 +536,9 @@ impl Recv {
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
         }
         // FAIM (#2075): the fields past SETTINGS_MAX_HEADER_LIST_SIZE were dropped, so what
-        // is left isn't what the peer sent. Refused as a head over it is.
-        if frame.is_over_size() {
+        // is left isn't what the peer sent. Refused as a head over it is. A block after the
+        // response's end is none of its trailers, and is refused below.
+        if frame.is_over_size() && !stream.state.is_recv_end_stream() {
             proto_err!(stream: "recv_trailers: frame is over size; stream={:?};",  stream.id);
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
         }

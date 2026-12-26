@@ -273,6 +273,21 @@ async fn trailers_over_the_header_list_limit_are_no_end() {
     }
 }
 
+/// It is none of the response's trailers, and takes nothing back (faim-http #2075).
+#[tokio::test]
+async fn a_block_over_the_limit_after_the_end_leaves_the_response_whole() {
+    let answer = [
+        frame(HEADERS, END_HEADERS, OK),
+        frame(DATA, END_STREAM, b"too large"),
+        frame(HEADERS, END_HEADERS | END_STREAM, &TRAILER.repeat(4)),
+    ];
+    let mut builder = client::Builder::new();
+    builder.max_header_list_size(100);
+    let answer = answer.concat();
+    let (read, _upload) = read_after(answer, Then::StaysOpen, builder, Upload::GoesOn).await;
+    assert_eq!(read.whole(), (b"too large".to_vec(), None));
+}
+
 /// Past the limit on its own resets, the client ends the connection in place of the
 /// stream, whose request may have ended too: the trailers' `END_STREAM` closes nothing
 /// before they are accepted.
