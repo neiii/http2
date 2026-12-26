@@ -560,13 +560,11 @@ impl Inner {
                 // the request headers, so don't allow.
                 if !peer.is_server() {
                     // This may be response headers for a stream we've already
-                    // forgotten about...
+                    // forgotten about. FAIM (#2104): it was reset or ended then, so
+                    // nothing more goes on it.
                     if self.actions.may_have_forgotten_stream(peer, id) {
-                        tracing::debug!(
-                            "recv_headers for old stream={:?}, sending STREAM_CLOSED",
-                            id,
-                        );
-                        return Err(Error::library_reset(id, Reason::STREAM_CLOSED));
+                        tracing::debug!("recv_headers for old stream={:?}, ignoring", id);
+                        return Ok(());
                     }
                 }
 
@@ -684,7 +682,7 @@ impl Inner {
                 }
 
                 if self.actions.may_have_forgotten_stream(peer, id) {
-                    tracing::debug!("recv_data for old stream={:?}, sending STREAM_CLOSED", id,);
+                    tracing::debug!("recv_data for old stream={:?}", id);
 
                     let sz = frame.flow_controlled_len();
                     // This should have been enforced at the codec::FramedRead layer, so
@@ -692,6 +690,11 @@ impl Inner {
                     assert!(sz <= super::MAX_WINDOW_SIZE as usize);
                     let sz = sz as WindowSize;
                     self.actions.recv.ignore_data(sz)?;
+
+                    // FAIM (#2104): as in `recv_headers`.
+                    if !peer.is_server() {
+                        return Ok(());
+                    }
 
                     return Err(Error::library_reset(id, Reason::STREAM_CLOSED));
                 }
@@ -1872,8 +1875,9 @@ impl Actions {
     /// frames in-flight, and by the time we receive them, our own state is
     /// gone. We *could* tear everything down by sending a GOAWAY, but it
     /// is more likely to be latency/memory constraints that caused this,
-    /// and not a bad actor. So be less catastrophic, the spec allows
-    /// us to send another RST_STREAM of STREAM_CLOSED.
+    /// and not a bad actor. So be less catastrophic: the spec allows
+    /// us to send another RST_STREAM of STREAM_CLOSED, as a server does, or
+    /// to ignore the frame, as a client does (FAIM, #2104).
     fn may_have_forgotten_stream(&self, peer: peer::Dyn, id: StreamId) -> bool {
         if id.is_zero() {
             return false;

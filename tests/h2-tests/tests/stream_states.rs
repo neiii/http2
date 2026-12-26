@@ -567,9 +567,8 @@ async fn skipped_stream_ids_are_implicitly_closed() {
         // send the response on a lower-numbered stream, which should be
         // implicitly closed.
         srv.send_frame(frames::headers(3).response(299)).await;
-        // however, our client choose to send a RST_STREAM because it
-        // can't tell if it had previously reset '3'.
-        srv.recv_frame(frames::reset(3).stream_closed()).await;
+        // our client ignores it, as it can't tell if it had previously reset '3'.
+        srv.ping_pong([1; 8]).await;
         srv.send_frame(frames::headers(5).response(200).eos()).await;
     };
 
@@ -701,8 +700,10 @@ async fn rst_stream_expires() {
         srv.send_frame(frames::data(1, vec![0; 16_384]).eos()).await;
         // window capacity is returned
         srv.recv_frame(frames::window_update(0, 16_384 * 2)).await;
-        // and then stream error
-        srv.recv_frame(frames::reset(1).stream_closed()).await;
+        // and nothing else is sent: the stream was reset once
+        srv.send_frame(frames::headers(1).field("foo", "bar").eos())
+            .await;
+        srv.ping_pong([2; 8]).await;
     };
 
     let client = async move {
@@ -760,9 +761,9 @@ async fn rst_stream_max() {
         srv.send_frame(frames::data(1, vec![0; 16]).eos()).await;
         // ping pong to be sure of no goaway
         srv.ping_pong([1; 8]).await;
-        // 3 has been evicted, will get a reset
+        // 3 has been evicted, and is ignored too
         srv.send_frame(frames::data(3, vec![0; 16]).eos()).await;
-        srv.recv_frame(frames::reset(3).stream_closed()).await;
+        srv.ping_pong([2; 8]).await;
     };
 
     let client = async move {

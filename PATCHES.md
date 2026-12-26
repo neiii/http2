@@ -188,3 +188,24 @@ random schedules, and in `tests/h2-tests/tests/told_windows.rs`. FAIM's are in f
 `crates/faim-proxy/tests/integration/http2_fork.rs` (the four calls) and
 `crates/faim-daemon/tests/integration/emulation/client_windows.rs` (the windows of a whole
 connection).
+
+## A client resets a stream once (faim-http #2104)
+
+`src/proto/streams/streams.rs`.
+
+The release remembers 50 streams it reset, each for a second. A response that arrives for
+one it has forgotten it answers with a second `RST_STREAM`, of `STREAM_CLOSED`, which
+FAIM's client never sent.
+
+- A client ignores `HEADERS` and `DATA` on a stream it has forgotten, and still gives the
+  connection back the window the `DATA` took. RFC 9113 §5.1 has an endpoint ignore what
+  arrives on a stream after it sent `RST_STREAM`.
+- It can't tell such a stream from one that ended, or from an id it skipped, so it ignores
+  what comes on those as well.
+- A server still resets one.
+
+The release's tests of it now expect no frame: `rst_stream_expires`, `rst_stream_max` and
+`skipped_stream_ids_are_implicitly_closed` in `tests/h2-tests/tests/stream_states.rs`,
+`padded_data_on_forgotten_stream_releases_connection_capacity` in `flow_control.rs` and
+`rogue_server_reused_headers` in `client_request.rs`. FAIM's is in faim-http's
+`crates/faim-daemon/tests/integration/emulation/crossed_resets.rs`.
